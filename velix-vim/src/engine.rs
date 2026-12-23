@@ -36,7 +36,7 @@ pub enum EditorEffect {
     LspInfo,
     NextDiagnostic,
     PrevDiagnostic,
-    Save { path: Option<String>, quit: bool },
+    Save { path: Option<String>, quit: bool, force: bool },
     Quit { force: bool },
     EditFile(String),
     BufferNext,
@@ -113,6 +113,15 @@ struct Pending {
 impl Pending {
     fn clear(&mut self) {
         *self = Self::default();
+    }
+
+    fn is_idle(&self) -> bool {
+        self.count1.is_none()
+            && self.register.is_none()
+            && !self.awaiting_register
+            && self.operator.is_none()
+            && self.count2.is_none()
+            && self.prefix.is_none()
     }
 
     fn effective_count(&self) -> usize {
@@ -240,6 +249,9 @@ pub struct VimEngine {
     goal_col: Option<usize>,
     /// Visual-block anchor `(line, col)` for `<C-v>` multi-cursor block expansion.
     visual_block_origin: Option<(usize, usize)>,
+    /// Keys typed so far for the Normal-mode command in progress (counts, registers,
+    /// operator, motion), so dot-repeat replays exactly what the user entered.
+    command_keys: Vec<KeyEvent>,
     /// Dot-repeat (`.`) recording of the last repeatable keystroke sequence.
     recording_repeat: Vec<KeyEvent>,
     is_recording: bool,
@@ -269,6 +281,7 @@ impl VimEngine {
             last_find: None,
             goal_col: None,
             visual_block_origin: None,
+            command_keys: Vec::new(),
             recording_repeat: Vec::new(),
             is_recording: false,
             last_repeat: Vec::new(),
@@ -394,6 +407,12 @@ impl VimEngine {
 
     pub fn handle_key(&mut self, doc: &mut Document, key: KeyEvent) -> Vec<EditorEffect> {
         let mut effects = Vec::new();
+        if self.mode == Mode::Normal && !self.replaying_repeat {
+            if self.pending.is_idle() {
+                self.command_keys.clear();
+            }
+            self.command_keys.push(key);
+        }
         match self.mode {
             Mode::Insert => self.handle_insert(doc, key, &mut effects),
             Mode::Replace => self.handle_replace_mode(doc, key, &mut effects),
@@ -409,12 +428,18 @@ impl VimEngine {
         effects
     }
 
-    fn begin_repeat_recording(&mut self, initial_keys: &[KeyEvent]) {
+    fn begin_repeat_recording(&mut self) {
         if !self.replaying_repeat {
-            self.recording_repeat.clear();
-            self.recording_repeat.extend_from_slice(initial_keys);
+            self.recording_repeat.clone_from(&self.command_keys);
             self.is_recording = true;
         }
+    }
+
+    /// Visual-mode edits cannot be dot-repeated yet. Drop the previous recording so `.`
+    /// does nothing instead of replaying an unrelated older command.
+    fn forget_repeat(&mut self) {
+        self.is_recording = false;
+        self.last_repeat.clear();
     }
 
     fn finish_repeat_recording(&mut self) {
@@ -570,10 +595,19 @@ impl VimEngine {
     }
 
     fn handle_replace_mode(&mut self, doc: &mut Document, key: KeyEvent, _effects: &mut Vec<EditorEffect>) {
+        if self.is_recording && !self.replaying_repeat {
+            self.recording_repeat.push(key);
+        }
         match key.code {
             KeyCode::Esc => {
                 doc.end_undo_group();
                 self.mode = Mode::Normal;
+                let slice = doc.text.slice(..);
+                doc.selection = doc.selection.clone().transform(|r| {
+                    let line_start = movement::move_line_start(slice, r.head);
+                    Range::point(r.head.saturating_sub(1).max(line_start))
+                });
+                self.finish_repeat_recording();
             }
             KeyCode::Char(c) if !key.ctrl && !key.alt => {
                 let len = doc.text.len_chars();
@@ -587,7 +621,11 @@ impl VimEngine {
                     };
                     (pos, end, Some(s.clone()))
                 });
-                let new_sel = doc.selection.map(&tx.changes);
+                // Step every cursor past the character it just wrote.
+                let new_sel = doc.selection.clone().transform(|r| {
+                    let start = tx.changes.map_pos(r.head.min(len), velix_core::Assoc::Before);
+                    Range::point(start + 1)
+                });
                 doc.commit(tx.with_selection(new_sel));
             }
             _ => {}
@@ -715,9 +753,13 @@ impl VimEngine {
         effects: &mut Vec<EditorEffect>,
     ) {
         match parse_ex_command(input) {
-            ExCommand::Write { path } => effects.push(EditorEffect::Save { path, quit: false }),
+            ExCommand::Write { path, force } => {
+                effects.push(EditorEffect::Save { path, quit: false, force })
+            }
             ExCommand::Quit { force } => effects.push(EditorEffect::Quit { force }),
-            ExCommand::WriteQuit { path } => effects.push(EditorEffect::Save { path, quit: true }),
+            ExCommand::WriteQuit { path, force } => {
+                effects.push(EditorEffect::Save { path, quit: true, force })
+            }
             ExCommand::Edit { path } => effects.push(EditorEffect::EditFile(path)),
             ExCommand::BufferNext => effects.push(EditorEffect::BufferNext),
             ExCommand::BufferPrev => effects.push(EditorEffect::BufferPrev),
@@ -786,6 +828,7 @@ impl VimEngine {
             cur..(cur + 1)
         };
 
+        let template = vim_replacement_template(replacement);
         let mut edits = Vec::new();
         let mut count = 0usize;
         for line_idx in line_range {
@@ -794,12 +837,12 @@ impl VimEngine {
             let line_text = slice.slice(start_char..start_char + len).to_string();
             let base_byte = slice.char_to_byte(start_char);
 
-            for m in re.find_iter(&line_text) {
+            for caps in re.captures_iter(&line_text) {
+                let Some(m) = caps.get(0) else { continue };
                 let ms = slice.byte_to_char(base_byte + m.start());
                 let me = slice.byte_to_char(base_byte + m.end());
-                let rep = re
-                    .replace(m.as_str(), replacement)
-                    .into_owned();
+                let mut rep = String::new();
+                caps.expand(&template, &mut rep);
                 edits.push((ms, me, Some(rep)));
                 count += 1;
                 if !global {
@@ -1078,11 +1121,24 @@ impl VimEngine {
                     self.apply_operator_visual(doc, Operator::Uppercase, effects);
                     return;
                 }
+                'J' => {
+                    self.forget_repeat();
+                    self.join_lines(doc, 1);
+                    let slice = doc.text.slice(..);
+                    doc.selection = doc.selection.clone().transform(|r| {
+                        Range::point(movement::clamp_normal_pos(slice, r.from()))
+                    });
+                    self.mode = Mode::Normal;
+                    self.visual_block_origin = None;
+                    self.pending.clear();
+                    return;
+                }
                 'I' if self.mode == Mode::VisualBlock => {
                     // Insert at start of every block cursor!
                     self.mode = Mode::Insert;
                     self.visual_block_origin = None;
                     doc.selection = doc.selection.clone().transform(|r| Range::point(r.from()));
+                    self.forget_repeat();
                     doc.begin_undo_group();
                     return;
                 }
@@ -1091,6 +1147,7 @@ impl VimEngine {
                     self.mode = Mode::Insert;
                     self.visual_block_origin = None;
                     doc.selection = doc.selection.clone().transform(|r| Range::point(r.to()));
+                    self.forget_repeat();
                     doc.begin_undo_group();
                     return;
                 }
@@ -1312,7 +1369,7 @@ impl VimEngine {
             'x' => {
                 let count = self.pending.effective_count();
                 let reg = self.pending.register;
-                self.begin_repeat_recording(&[key]);
+                self.begin_repeat_recording();
                 self.delete_chars_at_cursors(doc, count, false, reg);
                 self.finish_repeat_recording();
                 self.pending.clear();
@@ -1320,7 +1377,7 @@ impl VimEngine {
             'X' => {
                 let count = self.pending.effective_count();
                 let reg = self.pending.register;
-                self.begin_repeat_recording(&[key]);
+                self.begin_repeat_recording();
                 self.delete_chars_at_cursors(doc, count, true, reg);
                 self.finish_repeat_recording();
                 self.pending.clear();
@@ -1328,14 +1385,13 @@ impl VimEngine {
             's' => {
                 let count = self.pending.effective_count();
                 let reg = self.pending.register;
-                self.begin_repeat_recording(&[key]);
+                self.begin_repeat_recording();
                 doc.begin_undo_group();
                 self.delete_chars_at_cursors(doc, count, false, reg);
                 self.mode = Mode::Insert;
                 self.pending.clear();
             }
             'S' => {
-                self.begin_repeat_recording(&[key]);
                 self.apply_linewise_operator(doc, Operator::Change, effects);
             }
             'r' => {
@@ -1343,19 +1399,21 @@ impl VimEngine {
             }
             'R' => {
                 self.pending.clear();
+                self.begin_repeat_recording();
                 doc.begin_undo_group();
                 self.mode = Mode::Replace;
             }
             '~' => {
                 let count = self.pending.effective_count();
-                self.begin_repeat_recording(&[key]);
+                self.begin_repeat_recording();
                 self.toggle_case_at_cursors(doc, count);
                 self.finish_repeat_recording();
                 self.pending.clear();
             }
             'J' => {
-                self.begin_repeat_recording(&[key]);
-                self.join_lines(doc);
+                self.begin_repeat_recording();
+                let joins = self.pending.effective_count().max(2) - 1;
+                self.join_lines(doc, joins);
                 self.finish_repeat_recording();
                 self.pending.clear();
             }
@@ -1363,13 +1421,13 @@ impl VimEngine {
             // Insert entry
             'i' => {
                 self.pending.clear();
-                self.begin_repeat_recording(&[key]);
+                self.begin_repeat_recording();
                 doc.begin_undo_group();
                 self.mode = Mode::Insert;
             }
             'I' => {
                 self.pending.clear();
-                self.begin_repeat_recording(&[key]);
+                self.begin_repeat_recording();
                 let slice = doc.text.slice(..);
                 doc.selection = doc.selection.clone().transform(|r| {
                     Range::point(movement::move_first_non_whitespace(slice, r.cursor(slice)))
@@ -1379,7 +1437,7 @@ impl VimEngine {
             }
             'a' => {
                 self.pending.clear();
-                self.begin_repeat_recording(&[key]);
+                self.begin_repeat_recording();
                 let slice = doc.text.slice(..);
                 doc.selection = doc.selection.clone().transform(|r| {
                     let pos = r.cursor(slice);
@@ -1392,7 +1450,7 @@ impl VimEngine {
             }
             'A' => {
                 self.pending.clear();
-                self.begin_repeat_recording(&[key]);
+                self.begin_repeat_recording();
                 let slice = doc.text.slice(..);
                 doc.selection = doc.selection.clone().transform(|r| {
                     let pos = r.cursor(slice);
@@ -1404,13 +1462,13 @@ impl VimEngine {
             }
             'o' => {
                 self.pending.clear();
-                self.begin_repeat_recording(&[key]);
+                self.begin_repeat_recording();
                 self.open_line(doc, true);
                 self.mode = Mode::Insert;
             }
             'O' => {
                 self.pending.clear();
-                self.begin_repeat_recording(&[key]);
+                self.begin_repeat_recording();
                 self.open_line(doc, false);
                 self.mode = Mode::Insert;
             }
@@ -1418,14 +1476,14 @@ impl VimEngine {
             // Paste
             'p' => {
                 let reg = self.pending.register;
-                self.begin_repeat_recording(&[key]);
+                self.begin_repeat_recording();
                 self.paste(doc, reg, true);
                 self.finish_repeat_recording();
                 self.pending.clear();
             }
             'P' => {
                 let reg = self.pending.register;
-                self.begin_repeat_recording(&[key]);
+                self.begin_repeat_recording();
                 self.paste(doc, reg, false);
                 self.finish_repeat_recording();
                 self.pending.clear();
@@ -1662,7 +1720,7 @@ impl VimEngine {
             }
             PrefixKey::ReplaceChar => {
                 let count = self.pending.effective_count();
-                self.begin_repeat_recording(&[KeyEvent::char('r'), key]);
+                self.begin_repeat_recording();
                 let len = doc.text.len_chars();
                 let tx = Transaction::change_by_selection(&doc.text, &doc.selection, |r| {
                     let pos = r.cursor(doc.text.slice(..));
@@ -1755,27 +1813,6 @@ impl VimEngine {
     ) {
         if let Some(op) = self.pending.operator {
             let reg = self.pending.register;
-            let op_key = KeyEvent::char(op.symbol().chars().next().unwrap_or('d'));
-            let obj_char = if obj_type == TextObjectType::Inside { 'i' } else { 'a' };
-            let target_char = match &target {
-                TextObjectTarget::Word { long: false } => 'w',
-                TextObjectTarget::Word { long: true } => 'W',
-                TextObjectTarget::Paragraph => 'p',
-                TextObjectTarget::Pair('(', _) => '(',
-                TextObjectTarget::Pair('{', _) => '{',
-                TextObjectTarget::Pair('[', _) => '[',
-                TextObjectTarget::Pair('<', _) => '<',
-                TextObjectTarget::Quote(q) => *q,
-                TextObjectTarget::Ast(AstObjectKind::Function) => 'f',
-                TextObjectTarget::Ast(AstObjectKind::Class) => 'c',
-                TextObjectTarget::Ast(AstObjectKind::Argument) => 'a',
-                TextObjectTarget::Ast(AstObjectKind::Comment) => 'm',
-                _ => 'w',
-            };
-            if matches!(op, Operator::Delete | Operator::Change | Operator::Indent | Operator::Dedent | Operator::Lowercase | Operator::Uppercase | Operator::ToggleCase) {
-                self.begin_repeat_recording(&[op_key, KeyEvent::char(obj_char), KeyEvent::char(target_char)]);
-            }
-
             let ranges: Vec<(usize, usize)> = doc
                 .selection
                 .iter()
@@ -1786,10 +1823,7 @@ impl VimEngine {
                 .collect();
             self.pending.clear();
             if !ranges.is_empty() {
-                self.execute_operator_on_ranges(doc, op, &ranges, false, reg, effects);
-                if op != Operator::Change {
-                    self.finish_repeat_recording();
-                }
+                self.execute_repeatable_operator(doc, op, &ranges, false, reg, effects);
             }
         } else if self.mode.is_visual() {
             // Select text object for every cursor in Visual mode!
@@ -1831,7 +1865,7 @@ impl VimEngine {
             let (ranges, linewise) = self.compute_operator_motion_ranges(doc, &motion, count, op);
             self.pending.clear();
             if !ranges.is_empty() {
-                self.execute_operator_on_ranges(doc, op, &ranges, linewise, reg, effects);
+                self.execute_repeatable_operator(doc, op, &ranges, linewise, reg, effects);
             }
             return;
         }
@@ -1916,11 +1950,17 @@ impl VimEngine {
                 };
 
                 if extend {
-                    // Maintain inclusive Visual selection head semantics
-                    if new_pos >= r.anchor {
-                        Range::new(r.anchor, (new_pos + 1).min(slice.len_chars()))
+                    // Visual selections include the char under both ends. A backward range
+                    // stores its anchor one past the anchor char, so recover that first.
+                    let anchor_char = if r.head >= r.anchor {
+                        r.anchor
                     } else {
-                        Range::new(r.anchor, new_pos)
+                        r.anchor - 1
+                    };
+                    if new_pos >= anchor_char {
+                        Range::new(anchor_char, (new_pos + 1).min(slice.len_chars()))
+                    } else {
+                        Range::new((anchor_char + 1).min(slice.len_chars()), new_pos)
                     }
                 } else {
                     Range::point(movement::clamp_normal_pos(slice, new_pos))
@@ -2112,11 +2152,6 @@ impl VimEngine {
         let total = movement::effective_line_count(slice);
         let len = slice.len_chars();
 
-        if matches!(op, Operator::Delete | Operator::Change | Operator::Indent | Operator::Dedent) {
-            let ch = op.symbol().chars().next().unwrap_or('d');
-            self.begin_repeat_recording(&[KeyEvent::char(ch), KeyEvent::char(ch)]);
-        }
-
         let ranges: Vec<(usize, usize)> = doc
             .selection
             .iter()
@@ -2138,8 +2173,25 @@ impl VimEngine {
             .collect();
 
         self.pending.clear();
-        self.execute_operator_on_ranges(doc, op, &ranges, true, reg, effects);
-        if op != Operator::Change {
+        self.execute_repeatable_operator(doc, op, &ranges, true, reg, effects);
+    }
+
+    /// Run a Normal-mode operator and record it for `.`. Yanks are not repeatable, and
+    /// `c` keeps recording until Insert mode ends.
+    fn execute_repeatable_operator(
+        &mut self,
+        doc: &mut Document,
+        op: Operator,
+        ranges: &[(usize, usize)],
+        linewise: bool,
+        reg: Option<char>,
+        effects: &mut Vec<EditorEffect>,
+    ) {
+        if op != Operator::Yank {
+            self.begin_repeat_recording();
+        }
+        self.execute_operator_on_ranges(doc, op, ranges, linewise, reg, effects);
+        if op != Operator::Yank && op != Operator::Change {
             self.finish_repeat_recording();
         }
     }
@@ -2152,6 +2204,9 @@ impl VimEngine {
     ) {
         let reg = self.pending.register;
         let linewise = self.mode == Mode::VisualLine;
+        if op != Operator::Yank {
+            self.forget_repeat();
+        }
         self.last_visual = Some((self.mode, doc.selection.clone()));
         let ranges: Vec<(usize, usize)> = doc
             .selection
@@ -2383,16 +2438,25 @@ impl VimEngine {
         }
     }
 
-    fn join_lines(&mut self, doc: &mut Document) {
+    /// Join every line each selection spans, and at least `min_joins` line breaks from
+    /// the first one.
+    fn join_lines(&mut self, doc: &mut Document, min_joins: usize) {
         let slice = doc.text.slice(..);
+        let len = slice.len_chars();
         let total = movement::effective_line_count(slice);
-        let mut edits = Vec::new();
+        let mut lines = Vec::new();
         for r in doc.selection.iter() {
-            let pos = r.cursor(slice);
-            let line = slice.char_to_line(pos.min(slice.len_chars().saturating_sub(1)));
-            if line + 1 >= total {
-                continue;
-            }
+            let last_char = r.to().saturating_sub(1).max(r.from());
+            let first = slice.char_to_line(r.from().min(len.saturating_sub(1)));
+            let last = slice.char_to_line(last_char.min(len.saturating_sub(1)));
+            let end = last.max(first + min_joins).min(total.saturating_sub(1));
+            lines.extend(first..end);
+        }
+        lines.sort_unstable();
+        lines.dedup();
+
+        let mut edits = Vec::new();
+        for line in lines {
             let eol = movement::line_end_exclusive(slice, line);
             let next_start = slice.line_to_char(line + 1);
             let mut next_non_ws = next_start;
@@ -2530,6 +2594,7 @@ impl VimEngine {
             .collect();
         let tx = Transaction::change(&doc.text, edits);
         doc.commit(tx);
+        self.forget_repeat();
         self.mode = Mode::Normal;
         self.visual_block_origin = None;
         self.pending.clear();
@@ -2550,7 +2615,12 @@ impl VimEngine {
             } else {
                 len
             };
-            Range::new(s, e)
+            // Keep the direction so further motions extend from the original anchor line.
+            if r.head < r.anchor {
+                Range::new(e, s)
+            } else {
+                Range::new(s, e)
+            }
         });
     }
 
@@ -2568,6 +2638,33 @@ impl VimEngine {
             doc.selection = doc.selection.clone().push(new_range);
         }
     }
+}
+
+/// Translate a Vim `:s` replacement (`&`, `\1`, `\n`, literal `$`) into the template syntax
+/// used by `regex::Captures::expand`.
+fn vim_replacement_template(replacement: &str) -> String {
+    let mut out = String::with_capacity(replacement.len());
+    let mut chars = replacement.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '$' => out.push_str("$$"),
+            '&' => out.push_str("${0}"),
+            '\\' => match chars.next() {
+                Some(d) if d.is_ascii_digit() => {
+                    out.push_str("${");
+                    out.push(d);
+                    out.push('}');
+                }
+                Some('n' | 'r') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some('$') => out.push_str("$$"),
+                Some(other) => out.push(other),
+                None => out.push('\\'),
+            },
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 /// Helper for tests & scripting: feed a Vim key sequence like `"ci\"hello<Esc>"` or `"3dw"`.
@@ -2688,5 +2785,149 @@ mod tests {
         // Undo both, then run `:%s/a/A/g`
         run(&mut vim, &mut doc, "uu:%s/a/A/g<CR>");
         assert_eq!(doc.text.to_string(), "AlphA\nbetA\ngAmmA\n");
+    }
+
+    fn edit(text: &str, keys: &str) -> String {
+        let mut doc = Document::from_str(0, text, LanguageId::PlainText);
+        let mut vim = VimEngine::new();
+        run(&mut vim, &mut doc, keys);
+        doc.text.to_string()
+    }
+
+    #[test]
+    fn dot_repeats_operator_motion_change() {
+        assert_eq!(edit("one two three\n", "cwNEW<Esc>w."), "NEW NEW three\n");
+    }
+
+    #[test]
+    fn dot_repeats_operator_with_find_motion() {
+        assert_eq!(edit("a,b,c,d\n", "df,."), "c,d\n");
+    }
+
+    #[test]
+    fn dot_repeats_the_original_count() {
+        assert_eq!(edit("abcdefgh\n", "3x."), "gh\n");
+    }
+
+    #[test]
+    fn dot_repeats_case_operator_on_text_object() {
+        assert_eq!(edit("one two\n", "gUiww."), "ONE TWO\n");
+    }
+
+    #[test]
+    fn dot_after_visual_edit_does_not_replay_an_older_command() {
+        assert_eq!(edit("abc\ndef\nghi\n", "xVd."), "def\nghi\n");
+    }
+
+    #[test]
+    fn replace_mode_advances_the_cursor() {
+        assert_eq!(edit("hello\n", "Rxyz<Esc>"), "xyzlo\n");
+    }
+
+    #[test]
+    fn replace_mode_works_with_multiple_cursors() {
+        assert_eq!(edit("hello\nworld\n", "<A-j>Rxy<Esc>"), "xyllo\nxyrld\n");
+    }
+
+    #[test]
+    fn backward_visual_selection_includes_the_anchor_char() {
+        assert_eq!(edit("hello world\n", "wvbd"), "orld\n");
+    }
+
+    #[test]
+    fn visual_line_extends_upward_over_every_line() {
+        assert_eq!(edit("a\nb\nc\nd\n", "jjVkkd"), "d\n");
+    }
+
+    #[test]
+    fn visual_line_can_reverse_direction() {
+        assert_eq!(edit("a\nb\nc\nd\n", "jVkjjd"), "a\nd\n");
+    }
+
+    #[test]
+    fn visual_join_joins_only_the_selected_lines() {
+        assert_eq!(edit("a\nb\nc\n", "vjJ"), "a b\nc\n");
+    }
+
+    #[test]
+    fn join_honours_count() {
+        assert_eq!(edit("a\nb\nc\nd\n", "3J"), "a b c\nd\n");
+    }
+
+    #[test]
+    fn substitute_treats_dollar_as_literal() {
+        assert_eq!(edit("foo\n", ":s/foo/$foo/<CR>"), "$foo\n");
+    }
+
+    #[test]
+    fn substitute_unescapes_the_delimiter() {
+        assert_eq!(edit("a/b\n", ":s/a\\/b/c\\/d/<CR>"), "c/d\n");
+    }
+
+    #[test]
+    fn substitute_supports_vim_group_references() {
+        assert_eq!(edit("ab\n", ":s/(a)(b)/\\2\\1&\\&/<CR>"), "baab&\n");
+    }
+
+    #[test]
+    fn substitute_respects_context_around_the_match() {
+        assert_eq!(edit("foobar foo\n", ":s/foo\\B/X/<CR>"), "Xbar foo\n");
+    }
+
+    /// Feed pseudo-random keys to the engine. A panic loses the user's unsaved work, and
+    /// undoing everything must bring back the exact original text.
+    #[test]
+    fn random_keys_never_panic_and_undo_restores_the_text() {
+        const TEXTS: [(&str, LanguageId); 5] = [
+            ("", LanguageId::PlainText),
+            ("no newline", LanguageId::PlainText),
+            ("한글 텍스트\n\n  \tindented 🎉 line\n", LanguageId::PlainText),
+            ("fn a(x: i32) {\n    b(\"s\", [1, 2]);\n}\n\nfn c() {}\n", LanguageId::Rust),
+            ("\r\nwindows\r\nlines\r\n", LanguageId::PlainText),
+        ];
+        const KEYS: &str = "hjklwbeWBE0^$G%{}fFtT;,dcyxXsSrR~JiIaAoOpPvVu.nN*#/?:<>()[]gzm'`\"123459 qQ_é";
+        let special = [
+            KeyCode::Esc, KeyCode::Esc, KeyCode::Esc, KeyCode::Enter, KeyCode::Backspace,
+            KeyCode::Delete, KeyCode::Tab, KeyCode::Left, KeyCode::Right, KeyCode::Up,
+            KeyCode::Down, KeyCode::Home, KeyCode::End,
+        ];
+        let chars: Vec<char> = KEYS.chars().collect();
+        let rounds: u64 = std::env::var("VELIX_FUZZ_ROUNDS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(100);
+
+        for seed in 0..rounds {
+            let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            let mut next = |bound: usize| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state % bound as u64) as usize
+            };
+            let (text, language) = TEXTS[next(TEXTS.len())];
+            let mut doc = Document::from_str(0, text, language);
+            let mut vim = VimEngine::new();
+            let mut typed = Vec::new();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                for _ in 0..60 {
+                    let key = match next(10) {
+                        0 | 1 => KeyEvent::special(special[next(special.len())]),
+                        2 => KeyEvent::ctrl(['r', 'n', 'v', 'w', 'h', 'c'][next(6)]),
+                        3 => KeyEvent::alt(['j', 'k', 'o', 'i', ','][next(5)]),
+                        _ => KeyEvent::char(chars[next(chars.len())]),
+                    };
+                    typed.push(key);
+                    vim.handle_key(&mut doc, key);
+                }
+                vim.handle_key(&mut doc, KeyEvent::special(KeyCode::Esc));
+                while doc.undo() {}
+                doc.text.to_string()
+            }));
+            match result {
+                Ok(undone) => assert_eq!(undone, text, "seed {seed}, keys {typed:?}"),
+                Err(_) => panic!("seed {seed} panicked on {text:?} after {typed:?}"),
+            }
+        }
     }
 }

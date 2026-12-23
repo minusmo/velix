@@ -869,4 +869,50 @@ mod tests {
             .join("");
         assert!(rendered.contains("File Picker"));
     }
+
+    /// Drive the whole app (pickers, splits, scrolling) with pseudo-random keys and render
+    /// every frame at several terminal sizes, including unusably small ones.
+    #[test]
+    fn random_keys_render_without_panic() {
+        const KEYS: &str = "hjklwbeG$0dcyxpPvVuoOiaIAJ.nN*/() 'gzfbds?qrt]c[\"3";
+        let root = std::env::temp_dir().join(format!("velix-ui-fuzz-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("sample.txt");
+        let text = "한글 wide 🎉 chars\n\tTabbed line\n\n".repeat(30) + &"long ".repeat(80);
+        std::fs::write(&file, text).unwrap();
+
+        let chars: Vec<char> = KEYS.chars().collect();
+        let rounds: u64 = std::env::var("VELIX_FUZZ_ROUNDS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(40);
+        for seed in 0..rounds {
+            let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            let mut next = |bound: usize| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state % bound as u64) as usize
+            };
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let mut app = App::new(root.clone(), &[file.clone()], tx).unwrap();
+            let (w, h) = [(100, 30), (40, 10), (8, 3), (1, 1)][next(4)];
+            let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+            for _ in 0..60 {
+                let (code, mods) = match next(8) {
+                    0 => (CtKeyCode::Esc, KeyModifiers::NONE),
+                    1 => (CtKeyCode::Enter, KeyModifiers::NONE),
+                    2 => (
+                        CtKeyCode::Char(['w', 'd', 'u', 'f', 'b', 'n', 'v', 'r'][next(8)]),
+                        KeyModifiers::CONTROL,
+                    ),
+                    3 => (CtKeyCode::Char(['j', 'k', 'o'][next(3)]), KeyModifiers::ALT),
+                    _ => (CtKeyCode::Char(chars[next(chars.len())]), KeyModifiers::NONE),
+                };
+                app.handle_crossterm_key(CtKeyEvent::new(code, mods));
+                terminal.draw(|f| draw(f, &mut app)).unwrap();
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

@@ -23,6 +23,27 @@
   - `nucleo-matcher`(Helix의 퍼지 매처) + `ignore` 기반 파일 피커 / 버퍼 피커 / 실시간 전역 Grep / AST 심볼 피커 / 진단 피커 + 실시간 미리보기
   - 수직/수평 화면 분할(`<C-w>v`, `<C-w>s`, `<C-w>h/j/k/l`, `<C-w>q`), Which-Key 팝업, 인라인 진단 가상 텍스트, 4종 True-Color 테마(`catppuccin`, `tokyonight`, `gruvbox`, `helix`)
 
+> **알파 버전 (0.1.0-alpha.1)** — 아직 안정 버전이 아닙니다. 버전 관리 중인 파일에서 사용하기를 권장하며, 미지원 기능은 [CHANGELOG의 알려진 제한](CHANGELOG.md#알려진-제한)을 확인하세요.
+
+## 설치
+
+**macOS (Apple Silicon)** — [GitHub CLI](https://cli.github.com/)로 사전 빌드 바이너리를 받습니다.
+
+```bash
+gh release download v0.1.0-alpha.1 -R minusmo/vilix -p '*aarch64-apple-darwin*'
+shasum -a 256 -c velix-v0.1.0-alpha.1-aarch64-apple-darwin.tar.gz.sha256
+tar xzf velix-v0.1.0-alpha.1-aarch64-apple-darwin.tar.gz
+./velix-v0.1.0-alpha.1-aarch64-apple-darwin/velix --version
+```
+
+바이너리는 Apple 공증을 받지 않았습니다. 브라우저로 받아서 실행이 차단되면 `xattr -d com.apple.quarantine velix`를 실행하세요.
+
+**소스에서 설치** (Rust와 C 컴파일러 필요)
+
+```bash
+cargo install --locked --git https://github.com/minusmo/vilix --tag v0.1.0-alpha.1 velix-term
+```
+
 ## 빌드 및 실행
 
 ```bash
@@ -42,7 +63,7 @@ cargo run --release -- [파일경로...]
 | `v` / `V` / `<C-v>` | 문자 / 줄 / 블록 비주얼 모드 (블록에서 `I` / `A` 동시 입력) |
 | `u` / `<C-r>` / `.` | 그룹 Undo / Redo / Dot Repeat |
 | `/` / `?` / `n` / `N` / `*` / `#` | 정규식 검색 및 단어 검색 |
-| `:w`, `:q`, `:wq`, `:%s/a/b/g`, `:theme <name>` | Ex 명령 |
+| `:w`, `:q`, `:wq`, `:%s/a/b/g`, `:theme <name>` | Ex 명령 (다른 파일을 덮어쓸 때는 `:w!`) |
 
 ### Helix 엔진 다중 커서 & Tree-sitter 기능
 | 키 | 동작 |
