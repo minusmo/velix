@@ -40,8 +40,10 @@ tar xzf velix-v0.1.0-alpha.1-aarch64-apple-darwin.tar.gz
 
 **소스에서 설치** (Rust와 C 컴파일러 필요)
 
+저장소가 비공개인 동안에는 cargo가 Git 인증 정보를 쓰도록 `CARGO_NET_GIT_FETCH_WITH_CLI=true`가 필요합니다.
+
 ```bash
-cargo install --locked --git https://github.com/minusmo/vilix --tag v0.1.0-alpha.1 velix-term
+CARGO_NET_GIT_FETCH_WITH_CLI=true cargo install --locked --git https://github.com/minusmo/vilix --tag v0.1.0-alpha.1 velix-term
 ```
 
 ## 빌드 및 실행
