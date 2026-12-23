@@ -1,0 +1,20 @@
+[package]
+name = "velix-term"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "velix"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+velix-core.workspace = true
+velix-vim.workspace = true
+velix-lsp.workspace = true
+ratatui.workspace = true
+crossterm.workspace = true
+tokio.workspace = true
+futures.workspace = true
+nucleo-matcher.workspace = true
+ignore.workspace = true

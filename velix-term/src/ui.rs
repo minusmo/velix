@@ -1,0 +1,872 @@
+use ratatui::layout::{Constraint, Direction as LayoutDir, Layout, Rect};
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
+use ratatui::Frame;
+use velix_core::{movement, search, DiagnosticSeverity, Document, HighlightSpan};
+use velix_vim::Mode;
+
+use crate::app::{App, SplitAxis};
+
+pub fn draw(frame: &mut Frame, app: &mut App) {
+    let area = frame.area();
+    // Base background fill
+    frame.render_widget(
+        Block::default().style(Style::default().bg(app.theme.bg).fg(app.theme.fg)),
+        area,
+    );
+
+    if area.height < 3 {
+        return;
+    }
+
+    let chunks = Layout::default()
+        .direction(LayoutDir::Vertical)
+        .constraints([
+            Constraint::Min(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+        ])
+        .split(area);
+
+    let editor_area = chunks[0];
+    let status_area = chunks[1];
+    let cmd_area = chunks[2];
+
+    // Render panes (supports vertical/horizontal splits)
+    let pane_count = app.panes.len().max(1);
+    let constraints: Vec<Constraint> = (0..pane_count)
+        .map(|_| Constraint::Ratio(1, pane_count as u32))
+        .collect();
+    let split_dir = match app.split_axis {
+        SplitAxis::Vertical => LayoutDir::Horizontal,
+        SplitAxis::Horizontal => LayoutDir::Vertical,
+    };
+    let pane_areas = Layout::default()
+        .direction(split_dir)
+        .constraints(constraints)
+        .split(editor_area);
+
+    for (idx, &rect) in pane_areas.iter().enumerate() {
+        app.panes[idx].last_height = rect.height as usize;
+        app.ensure_cursor_visible(idx);
+        render_pane(frame, app, idx, rect);
+    }
+
+    render_statusline(frame, app, status_area);
+    render_command_bar(frame, app, cmd_area);
+
+    // Floating overlays
+    if let Some((title, hints)) = app.vim.which_key_hints() {
+        render_which_key(frame, app, editor_area, title, &hints);
+    }
+    if let Some(hover) = &app.hover_popup {
+        render_hover_popup(frame, app, editor_area, hover);
+    }
+    if app.completion_popup.is_some() {
+        render_completion_popup(frame, app, editor_area);
+    }
+    if app.picker.is_some() {
+        render_picker_modal(frame, app, area);
+    }
+    if app.help_popup {
+        render_help_modal(frame, app, area);
+    }
+}
+
+fn render_pane(frame: &mut Frame, app: &App, pane_idx: usize, area: Rect) {
+    let pane = &app.panes[pane_idx];
+    let is_active = pane_idx == app.active_pane;
+    let Some(doc) = app.doc_by_id(pane.doc_id) else {
+        return;
+    };
+
+    // Optional left border between vertical splits
+    let inner = if app.panes.len() > 1 {
+        let title = format!(
+            " {}{} ",
+            doc.display_name(),
+            if doc.is_modified() { " [+]" } else { "" }
+        );
+        let border_color = if is_active {
+            app.theme.accent
+        } else {
+            app.theme.border
+        };
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .title(title)
+            .border_style(Style::default().fg(border_color))
+            .style(Style::default().bg(app.theme.bg));
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        inner
+    } else {
+        area
+    };
+
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
+
+    // Empty unnamed scratch buffer welcome hint
+    if doc.path.is_none() && doc.text.len_chars() == 0 && app.vim.mode == Mode::Normal {
+        render_welcome_screen(frame, app, inner);
+        return;
+    }
+
+    let slice = doc.text.slice(..);
+    let total_lines = movement::effective_line_count(slice);
+    let visible_rows = inner.height as usize;
+    let start_line = pane.scroll_row.min(total_lines.saturating_sub(1));
+    let end_line = (start_line + visible_rows).min(total_lines);
+
+    // Viewport-scoped Tree-sitter syntax highlight spans (fast O(viewport)!)
+    let vp_start_byte = doc.text.line_to_byte(start_line);
+    let vp_end_byte = if end_line < doc.text.len_lines() {
+        doc.text.line_to_byte(end_line)
+    } else {
+        doc.text.len_bytes()
+    };
+    let hl_spans: Vec<HighlightSpan> = doc
+        .syntax
+        .as_ref()
+        .map(|s| s.highlight_range(&doc.text, vp_start_byte, vp_end_byte))
+        .unwrap_or_default();
+
+    // Active search matches (if highlight active)
+    let search_matches: Vec<(usize, usize)> =
+        if app.vim.search_highlight_active && !app.vim.last_search.is_empty() {
+            search::find_all_matches(slice, &app.vim.last_search)
+        } else {
+            Vec::new()
+        };
+
+    let primary_cursor_char = doc.selection.primary().cursor(slice);
+    let primary_line = if doc.text.len_chars() == 0 {
+        0
+    } else {
+        doc.text
+            .char_to_line(primary_cursor_char.min(doc.text.len_chars() - 1))
+    };
+
+    let gutter_digits = total_lines.to_string().len().max(3);
+    let gutter_width = if app.options.number || app.options.relativenumber {
+        gutter_digits + 3 // diagnostic sign + space + number + space
+    } else {
+        2
+    };
+
+    let mut rendered_lines: Vec<Line<'static>> = Vec::with_capacity(visible_rows);
+
+    for row_offset in 0..visible_rows {
+        let line_idx = start_line + row_offset;
+        if line_idx >= total_lines {
+            rendered_lines.push(Line::from(Span::styled(
+                format!("{:>width$}", "~", width = gutter_width.saturating_sub(1)),
+                Style::default().fg(app.theme.gutter_fg),
+            )));
+            continue;
+        }
+
+        let is_cursor_line = is_active && line_idx == primary_line;
+        let line_bg = if is_cursor_line {
+            app.theme.cursor_line_bg
+        } else {
+            app.theme.bg
+        };
+
+        let mut spans: Vec<Span<'static>> = Vec::new();
+
+        // 1. Gutter: diagnostic icon + line number
+        let line_diag = doc
+            .diagnostics
+            .iter()
+            .filter(|d| d.start_line == line_idx)
+            .min_by_key(|d| match d.severity {
+                DiagnosticSeverity::Error => 0,
+                DiagnosticSeverity::Warning => 1,
+                DiagnosticSeverity::Info => 2,
+                DiagnosticSeverity::Hint => 3,
+            });
+
+        let (diag_icon, diag_color) = match line_diag.map(|d| d.severity) {
+            Some(DiagnosticSeverity::Error) => ("●", app.theme.diag_error),
+            Some(DiagnosticSeverity::Warning) => ("▲", app.theme.diag_warn),
+            Some(DiagnosticSeverity::Info | DiagnosticSeverity::Hint) => ("ℹ", app.theme.diag_info),
+            None => (" ", app.theme.gutter_fg),
+        };
+        spans.push(Span::styled(
+            diag_icon.to_string(),
+            Style::default().fg(diag_color).bg(app.theme.bg),
+        ));
+
+        if app.options.number || app.options.relativenumber {
+            let num = if app.options.relativenumber && line_idx != primary_line {
+                line_idx.abs_diff(primary_line)
+            } else {
+                line_idx + 1
+            };
+            let num_style = if is_cursor_line {
+                Style::default()
+                    .fg(app.theme.gutter_active_fg)
+                    .bg(app.theme.bg)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(app.theme.gutter_fg).bg(app.theme.bg)
+            };
+            spans.push(Span::styled(
+                format!("{:>width$} ", num, width = gutter_digits + 1),
+                num_style,
+            ));
+        } else {
+            spans.push(Span::raw(" "));
+        }
+
+        // 2. Code characters with Tree-sitter syntax + search highlight + multi-cursor selections
+        let line_start_char = doc.text.line_to_char(line_idx);
+        let line_len = movement::line_len_no_newline(slice, line_idx);
+
+        // Render each char (handling cursor at EOL for Insert mode / empty line)
+        let mut hl_cursor = 0usize;
+        for col in 0..=line_len {
+            let char_idx = line_start_char + col;
+            let is_eol_cell = col == line_len;
+
+            // Check cursor/selection membership across ALL Helix cursors!
+            let (is_primary_cur, is_secondary_cur, is_selected) =
+                classify_char_selection(doc, char_idx, is_eol_cell, app.vim.mode);
+
+            if is_eol_cell && !is_primary_cur && !is_secondary_cur && !is_selected {
+                break;
+            }
+
+            let ch = if is_eol_cell {
+                ' '
+            } else {
+                let raw = doc.text.char(char_idx);
+                if raw == '\t' {
+                    ' '
+                } else {
+                    raw
+                }
+            };
+
+            let mut style = Style::default().fg(app.theme.fg).bg(line_bg);
+
+            // Apply Tree-sitter highlight
+            if !is_eol_cell {
+                let byte_idx = doc.text.char_to_byte(char_idx);
+                while hl_cursor < hl_spans.len() && hl_spans[hl_cursor].end_byte <= byte_idx {
+                    hl_cursor += 1;
+                }
+                for sp in &hl_spans[hl_cursor..] {
+                    if sp.start_byte > byte_idx {
+                        break;
+                    }
+                    if byte_idx >= sp.start_byte && byte_idx < sp.end_byte {
+                        style = app.theme.highlight_style(sp.kind).bg(line_bg);
+                    }
+                }
+            }
+
+            // Search match highlight
+            if !is_eol_cell
+                && search_matches
+                    .iter()
+                    .any(|&(a, b)| char_idx >= a && char_idx < b)
+            {
+                style = Style::default()
+                    .fg(app.theme.search_match_fg)
+                    .bg(app.theme.search_match_bg);
+            }
+
+            // Selection / Multi-cursor highlight
+            if is_selected {
+                style = style.bg(app.theme.selection_bg);
+            }
+            if is_active && is_primary_cur {
+                style = Style::default()
+                    .fg(app.theme.primary_cursor_fg)
+                    .bg(app.theme.primary_cursor_bg)
+                    .add_modifier(Modifier::BOLD);
+            } else if is_active && is_secondary_cur {
+                style = Style::default()
+                    .fg(app.theme.secondary_cursor_fg)
+                    .bg(app.theme.secondary_cursor_bg)
+                    .add_modifier(Modifier::BOLD);
+            }
+
+            spans.push(Span::styled(ch.to_string(), style));
+        }
+
+        // 3. Inline diagnostic virtual text (Helix style!)
+        if app.options.inline_diagnostics {
+            if let Some(d) = line_diag {
+                spans.push(Span::styled(
+                    format!("   ● {}", d.message),
+                    Style::default()
+                        .fg(diag_color)
+                        .bg(line_bg)
+                        .add_modifier(Modifier::ITALIC),
+                ));
+            }
+        }
+
+        rendered_lines.push(Line::from(spans));
+    }
+
+    frame.render_widget(
+        Paragraph::new(rendered_lines).style(Style::default().bg(app.theme.bg)),
+        inner,
+    );
+}
+
+fn classify_char_selection(
+    doc: &Document,
+    char_idx: usize,
+    is_eol_cell: bool,
+    mode: Mode,
+) -> (bool, bool, bool) {
+    let slice = doc.text.slice(..);
+    let mut is_primary_cur = false;
+    let mut is_secondary_cur = false;
+    let mut is_selected = false;
+
+    for (idx, r) in doc.selection.ranges().iter().enumerate() {
+        let cur = if mode == Mode::Insert || mode == Mode::Replace {
+            r.head
+        } else {
+            r.cursor(slice)
+        };
+        if char_idx == cur {
+            if idx == doc.selection.primary_index() {
+                is_primary_cur = true;
+            } else {
+                is_secondary_cur = true;
+            }
+        }
+        if !r.is_empty() && !is_eol_cell && char_idx >= r.from() && char_idx < r.to() {
+            is_selected = true;
+        }
+    }
+    (is_primary_cur, is_secondary_cur, is_selected)
+}
+
+fn render_welcome_screen(frame: &mut Frame, app: &App, area: Rect) {
+    let lines = vec![
+        Line::from(""),
+        Line::from(Span::styled(
+            "  ╦  ╦╔═╗╦  ╦═╗ ╦",
+            Style::default()
+                .fg(app.theme.accent)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            "  ╚╗╔╝║╣ ║  ║╔╩╦╝   Vim modal editing, powered by a Helix engine",
+            Style::default().fg(app.theme.accent),
+        )),
+        Line::from(Span::styled(
+            "   ╚╝ ╚═╝╩═╝╩╩ ╚═   Rope • Native Multi-Cursor • Tree-sitter • Built-in LSP",
+            Style::default().fg(app.theme.muted),
+        )),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("  <Space>f ", Style::default().fg(app.theme.syn_keyword).add_modifier(Modifier::BOLD)),
+            Span::styled("Fuzzy file picker        ", Style::default().fg(app.theme.fg)),
+            Span::styled("  <C-n>      ", Style::default().fg(app.theme.syn_function).add_modifier(Modifier::BOLD)),
+            Span::styled("Add next occurrence cursor", Style::default().fg(app.theme.fg)),
+        ]),
+        Line::from(vec![
+            Span::styled("  <Space>/ ", Style::default().fg(app.theme.syn_keyword).add_modifier(Modifier::BOLD)),
+            Span::styled("Global live grep         ", Style::default().fg(app.theme.fg)),
+            Span::styled("  <A-j>/<A-k>", Style::default().fg(app.theme.syn_function).add_modifier(Modifier::BOLD)),
+            Span::styled(" Add cursor below / above", Style::default().fg(app.theme.fg)),
+        ]),
+        Line::from(vec![
+            Span::styled("  <Space>s ", Style::default().fg(app.theme.syn_keyword).add_modifier(Modifier::BOLD)),
+            Span::styled("Document symbols (AST)   ", Style::default().fg(app.theme.fg)),
+            Span::styled("  Visual s/S ", Style::default().fg(app.theme.syn_function).add_modifier(Modifier::BOLD)),
+            Span::styled("Helix regex select / split", Style::default().fg(app.theme.fg)),
+        ]),
+        Line::from(vec![
+            Span::styled("  <Space>d ", Style::default().fg(app.theme.syn_keyword).add_modifier(Modifier::BOLD)),
+            Span::styled("LSP Diagnostics          ", Style::default().fg(app.theme.fg)),
+            Span::styled("  daf / cif  ", Style::default().fg(app.theme.syn_function).add_modifier(Modifier::BOLD)),
+            Span::styled("Tree-sitter AST text objects", Style::default().fg(app.theme.fg)),
+        ]),
+        Line::from(vec![
+            Span::styled("  <Space>? ", Style::default().fg(app.theme.syn_keyword).add_modifier(Modifier::BOLD)),
+            Span::styled("Full keybinding reference", Style::default().fg(app.theme.fg)),
+            Span::styled("  :theme     ", Style::default().fg(app.theme.syn_function).add_modifier(Modifier::BOLD)),
+            Span::styled("catppuccin | tokyonight | gruvbox | helix", Style::default().fg(app.theme.fg)),
+        ]),
+        Line::from(""),
+        Line::from(Span::styled(
+            "  Press `i` to start typing, `<Space>f` to open a file, or `:q` to quit.",
+            Style::default().fg(app.theme.muted),
+        )),
+    ];
+    frame.render_widget(
+        Paragraph::new(lines).style(Style::default().bg(app.theme.bg)),
+        area,
+    );
+}
+
+fn render_statusline(frame: &mut Frame, app: &App, area: Rect) {
+    let doc = app.active_doc();
+    let slice = doc.text.slice(..);
+    let pos = doc.selection.primary().cursor(slice);
+    let total_lines = movement::effective_line_count(slice).max(1);
+    let line = if doc.text.len_chars() == 0 {
+        0
+    } else {
+        doc.text.char_to_line(pos.min(doc.text.len_chars() - 1))
+    };
+    let col = pos.saturating_sub(doc.text.line_to_char(line));
+    let pct = ((line + 1) * 100) / total_lines;
+    let (errs, warns) = doc.diagnostic_counts();
+    let sel_count = doc.selection.len();
+    let pending = app.vim.pending_display();
+
+    let mut left_spans = vec![
+        Span::styled(
+            format!(" {} ", app.vim.mode.label()),
+            app.theme.mode_style(app.vim.mode),
+        ),
+        Span::styled(
+            format!(
+                " {}{} ",
+                doc.display_name(),
+                if doc.is_modified() { " [+]" } else { "" }
+            ),
+            Style::default()
+                .fg(app.theme.status_fg)
+                .bg(app.theme.status_bg)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ];
+
+    if sel_count > 1 {
+        left_spans.push(Span::styled(
+            format!(" {sel_count} cursors "),
+            Style::default()
+                .bg(app.theme.secondary_cursor_bg)
+                .fg(app.theme.secondary_cursor_fg)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+
+    left_spans.push(Span::styled(
+        format!(" [{}] ", doc.language.name()),
+        Style::default()
+            .fg(app.theme.muted)
+            .bg(app.theme.status_bg),
+    ));
+
+    let lsp_label = app.lsp.status_label(doc.language);
+    let right_text = format!(
+        "{}E:{} W:{} │ {} │ Ln {}, Col {} ({}%)",
+        if pending.is_empty() {
+            String::new()
+        } else {
+            format!("[{pending}] │ ")
+        },
+        errs,
+        warns,
+        lsp_label,
+        line + 1,
+        col + 1,
+        pct
+    );
+
+    let left_len: usize = left_spans.iter().map(|s| s.content.chars().count()).sum();
+    let right_len = right_text.chars().count() + 1;
+    let pad = (area.width as usize).saturating_sub(left_len + right_len);
+
+    left_spans.push(Span::styled(
+        " ".repeat(pad),
+        Style::default().bg(app.theme.status_bg),
+    ));
+    left_spans.push(Span::styled(
+        format!("{right_text} "),
+        Style::default()
+            .fg(app.theme.status_fg)
+            .bg(app.theme.status_bg),
+    ));
+
+    frame.render_widget(Paragraph::new(Line::from(left_spans)), area);
+}
+
+fn render_command_bar(frame: &mut Frame, app: &App, area: Rect) {
+    let content = match app.vim.mode {
+        Mode::Command => Line::from(vec![
+            Span::styled(":", Style::default().fg(app.theme.accent).add_modifier(Modifier::BOLD)),
+            Span::styled(app.vim.prompt_buffer.clone(), Style::default().fg(app.theme.fg)),
+            Span::styled("█", Style::default().fg(app.theme.accent)),
+        ]),
+        Mode::Search { forward } => Line::from(vec![
+            Span::styled(
+                if forward { "/" } else { "?" },
+                Style::default().fg(app.theme.accent).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(app.vim.prompt_buffer.clone(), Style::default().fg(app.theme.fg)),
+            Span::styled("█", Style::default().fg(app.theme.accent)),
+        ]),
+        Mode::MultiCursorRegex { split } => Line::from(vec![
+            Span::styled(
+                if split { "split regex: " } else { "select regex: " },
+                Style::default()
+                    .fg(app.theme.secondary_cursor_bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(app.vim.prompt_buffer.clone(), Style::default().fg(app.theme.fg)),
+            Span::styled("█", Style::default().fg(app.theme.secondary_cursor_bg)),
+        ]),
+        _ => Line::from(Span::styled(
+            format!(" {}", app.status_message),
+            Style::default().fg(app.theme.muted),
+        )),
+    };
+
+    frame.render_widget(
+        Paragraph::new(content).style(Style::default().bg(app.theme.surface)),
+        area,
+    );
+}
+
+fn render_which_key(
+    frame: &mut Frame,
+    app: &App,
+    editor_area: Rect,
+    title: &str,
+    hints: &[(&str, &str)],
+) {
+    let height = (hints.len() as u16 + 2).min(editor_area.height);
+    let width = 46u16.min(editor_area.width);
+    let rect = Rect {
+        x: editor_area.x + editor_area.width.saturating_sub(width + 1),
+        y: editor_area.y + editor_area.height.saturating_sub(height + 1),
+        width,
+        height,
+    };
+
+    frame.render_widget(Clear, rect);
+    let lines: Vec<Line<'static>> = hints
+        .iter()
+        .map(|(k, desc)| {
+            Line::from(vec![
+                Span::styled(
+                    format!(" {:<10} ", k),
+                    Style::default()
+                        .fg(app.theme.accent)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled((*desc).to_string(), Style::default().fg(app.theme.fg)),
+            ])
+        })
+        .collect();
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(format!(" {title} "))
+        .border_style(Style::default().fg(app.theme.accent))
+        .style(Style::default().bg(app.theme.surface));
+    frame.render_widget(Paragraph::new(lines).block(block), rect);
+}
+
+fn render_hover_popup(frame: &mut Frame, app: &App, area: Rect, text: &str) {
+    let w = (area.width * 60 / 100).max(30).min(area.width);
+    let h = (text.lines().count() as u16 + 3).clamp(5, area.height / 2);
+    let rect = Rect {
+        x: area.x + (area.width.saturating_sub(w)) / 2,
+        y: area.y + 1,
+        width: w,
+        height: h,
+    };
+    frame.render_widget(Clear, rect);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(" LSP Hover (Esc to close) ")
+        .border_style(Style::default().fg(app.theme.accent))
+        .style(Style::default().bg(app.theme.surface).fg(app.theme.fg));
+    frame.render_widget(
+        Paragraph::new(text.to_string())
+            .wrap(Wrap { trim: false })
+            .block(block),
+        rect,
+    );
+}
+
+fn render_completion_popup(frame: &mut Frame, app: &App, area: Rect) {
+    let Some(pop) = &app.completion_popup else {
+        return;
+    };
+    let h = (pop.items.len() as u16 + 2).min(12).min(area.height);
+    let w = 44u16.min(area.width);
+    let rect = Rect {
+        x: area.x + 6.min(area.width.saturating_sub(w)),
+        y: area.y + area.height.saturating_sub(h + 2),
+        width: w,
+        height: h,
+    };
+    frame.render_widget(Clear, rect);
+    let items: Vec<ListItem> = pop
+        .items
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let style = if i == pop.selected {
+                Style::default()
+                    .bg(app.theme.selection_bg)
+                    .fg(app.theme.accent)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(app.theme.fg)
+            };
+            let label = match &c.detail {
+                Some(d) => format!("{}  {}", c.label, d),
+                None => c.label.clone(),
+            };
+            ListItem::new(label).style(style)
+        })
+        .collect();
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(" Completions (Tab/Enter) ")
+        .border_style(Style::default().fg(app.theme.accent))
+        .style(Style::default().bg(app.theme.surface));
+    frame.render_widget(List::new(items).block(block), rect);
+}
+
+fn render_picker_modal(frame: &mut Frame, app: &App, area: Rect) {
+    let Some(picker) = &app.picker else {
+        return;
+    };
+    let modal = centered_rect(86, 82, area);
+    frame.render_widget(Clear, modal);
+
+    let outer = Block::default()
+        .borders(Borders::ALL)
+        .title(format!(
+            " {} ({}/{}) ",
+            picker.kind.title(),
+            picker.filtered_indices.len(),
+            picker.all_items.len()
+        ))
+        .border_style(Style::default().fg(app.theme.accent))
+        .style(Style::default().bg(app.theme.surface));
+    let inner = outer.inner(modal);
+    frame.render_widget(outer, modal);
+
+    let cols = Layout::default()
+        .direction(LayoutDir::Horizontal)
+        .constraints([Constraint::Percentage(48), Constraint::Percentage(52)])
+        .split(inner);
+
+    let left_rows = Layout::default()
+        .direction(LayoutDir::Vertical)
+        .constraints([Constraint::Length(3), Constraint::Min(1)])
+        .split(cols[0]);
+
+    // Query input box
+    let query_box = Paragraph::new(Line::from(vec![
+        Span::styled("> ", Style::default().fg(app.theme.accent).add_modifier(Modifier::BOLD)),
+        Span::styled(picker.query.clone(), Style::default().fg(app.theme.fg)),
+        Span::styled("█", Style::default().fg(app.theme.accent)),
+    ]))
+    .block(
+        Block::default()
+            .borders(Borders::ALL)
+            .title(" Query ")
+            .border_style(Style::default().fg(app.theme.border)),
+    );
+    frame.render_widget(query_box, left_rows[0]);
+
+    // Filtered list
+    let visible_h = left_rows[1].height.saturating_sub(2) as usize;
+    let scroll_start = if picker.selected >= visible_h && visible_h > 0 {
+        picker.selected + 1 - visible_h
+    } else {
+        0
+    };
+    let list_items: Vec<ListItem> = picker
+        .filtered_indices
+        .iter()
+        .enumerate()
+        .skip(scroll_start)
+        .take(visible_h.max(1))
+        .map(|(vis_idx, &item_idx)| {
+            let item = &picker.all_items[item_idx];
+            let selected = vis_idx == picker.selected;
+            let style = if selected {
+                Style::default()
+                    .bg(app.theme.selection_bg)
+                    .fg(app.theme.accent)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(app.theme.fg)
+            };
+            let text = match &item.detail {
+                Some(d) => format!("{}  ({})", item.label, d),
+                None => item.label.clone(),
+            };
+            ListItem::new(text).style(style)
+        })
+        .collect();
+    frame.render_widget(
+        List::new(list_items).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(app.theme.border)),
+        ),
+        left_rows[1],
+    );
+
+    // Live preview pane
+    let preview_lines: Vec<Line<'static>> = match &picker.preview_cache {
+        Some((_, lines)) => lines
+            .iter()
+            .enumerate()
+            .map(|(i, l)| {
+                Line::from(vec![
+                    Span::styled(
+                        format!("{:>3} ", i + 1),
+                        Style::default().fg(app.theme.gutter_fg),
+                    ),
+                    Span::styled(l.clone(), Style::default().fg(app.theme.fg)),
+                ])
+            })
+            .collect(),
+        None => vec![Line::from(Span::styled(
+            "  No preview available",
+            Style::default().fg(app.theme.muted),
+        ))],
+    };
+    frame.render_widget(
+        Paragraph::new(preview_lines).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(" Preview ")
+                .border_style(Style::default().fg(app.theme.border)),
+        ),
+        cols[1],
+    );
+}
+
+fn render_help_modal(frame: &mut Frame, app: &App, area: Rect) {
+    let modal = centered_rect(76, 78, area);
+    frame.render_widget(Clear, modal);
+    let help_lines = vec![
+        Line::from(Span::styled(
+            "Velix — Vim Grammar + Helix Core Engine",
+            Style::default()
+                .fg(app.theme.accent)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+        Line::from(Span::styled("Vim Verb -> Motion / Text Objects:", Style::default().fg(app.theme.syn_keyword).add_modifier(Modifier::BOLD))),
+        Line::from("  d/c/y/>/< + motion     Delete, Change, Yank, Indent, Dedent (e.g. 3dw, ci\", dap)"),
+        Line::from("  dd / cc / yy / D / C   Linewise & EOL shorthands; `.` dot-repeat; `u` / `<C-r>` undo tree"),
+        Line::from("  v / V / <C-v>          Visual, Visual-Line, Visual-Block (multi-cursor block I/A)"),
+        Line::from("  \"a..\"z / m<x> / '<x>   Multi-cursor registers & ChangeSet-tracked marks"),
+        Line::from(""),
+        Line::from(Span::styled("Helix Native Multi-Cursor & Tree-sitter Superpowers:", Style::default().fg(app.theme.syn_function).add_modifier(Modifier::BOLD))),
+        Line::from("  <C-n>                  Add next occurrence of word/selection as a cursor"),
+        Line::from("  <A-j> / <A-k>          Add cursor below / above"),
+        Line::from("  Visual `s` / `S`       Select / split regex matches inside selection into multi-cursors"),
+        Line::from("  ( / ) / <A-,>          Rotate primary cursor / collapse back to single cursor"),
+        Line::from("  <A-o> / <A-i>          Tree-sitter AST expand / shrink selection"),
+        Line::from("  if/af ic/ac ia/aa im   Tree-sitter AST objects (function, class, arg, comment)"),
+        Line::from("  ]f / [f, ]c / [c       Jump to next / previous function or class"),
+        Line::from(""),
+        Line::from(Span::styled("Batteries-Included Leader (<Space>) & Ex Commands:", Style::default().fg(app.theme.syn_string).add_modifier(Modifier::BOLD))),
+        Line::from("  <Space>f / b / /       Fuzzy File Picker / Buffers / Global Live Grep"),
+        Line::from("  <Space>s / d / k       Document Symbols / LSP Diagnostics / LSP Hover (`K`)"),
+        Line::from("  gd / gr / ]d / [d      LSP Go to Definition / References / Next-Prev Diagnostic"),
+        Line::from("  <C-w>v / s / h,j,k,l   Vertical/Horizontal splits & navigation"),
+        Line::from("  :w :q :wq :e :%s/a/b/g :theme catppuccin|tokyonight|gruvbox|helix  :lsp"),
+        Line::from(""),
+        Line::from(Span::styled("Press Esc, q, or Enter to close.", Style::default().fg(app.theme.muted))),
+    ];
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(" Velix Help ")
+        .border_style(Style::default().fg(app.theme.accent))
+        .style(Style::default().bg(app.theme.surface).fg(app.theme.fg));
+    frame.render_widget(
+        Paragraph::new(help_lines)
+            .wrap(Wrap { trim: false })
+            .block(block),
+        modal,
+    );
+}
+
+fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
+    let vert = Layout::default()
+        .direction(LayoutDir::Vertical)
+        .constraints([
+            Constraint::Percentage((100 - percent_y) / 2),
+            Constraint::Percentage(percent_y),
+            Constraint::Percentage((100 - percent_y) / 2),
+        ])
+        .split(r);
+    Layout::default()
+        .direction(LayoutDir::Horizontal)
+        .constraints([
+            Constraint::Percentage((100 - percent_x) / 2),
+            Constraint::Percentage(percent_x),
+            Constraint::Percentage((100 - percent_x) / 2),
+        ])
+        .split(vert[1])[1]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::{KeyCode as CtKeyCode, KeyEvent as CtKeyEvent, KeyModifiers};
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+    use tokio::sync::mpsc;
+
+    #[test]
+    fn renders_editor_multicursor_and_which_key_without_panic() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let root = std::env::current_dir().unwrap();
+        let sample = root.join("velix-core/src/selection.rs");
+        let files = if sample.exists() { vec![sample] } else { vec![] };
+        let mut app = App::new(root, &files, tx).unwrap();
+
+        let backend = TestBackend::new(100, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        // Initial render
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+
+        // Press Space to trigger Which-Key popup and render
+        app.handle_crossterm_key(CtKeyEvent::new(CtKeyCode::Char(' '), KeyModifiers::NONE));
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let rendered: String = buf
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect::<Vec<_>>()
+            .join("");
+        assert!(rendered.contains("Space (Helix Leader)"));
+        assert!(rendered.contains("NORMAL"));
+
+        // Press `f` to open fuzzy file picker and render
+        app.handle_crossterm_key(CtKeyEvent::new(CtKeyCode::Char('f'), KeyModifiers::NONE));
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let rendered: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect::<Vec<_>>()
+            .join("");
+        assert!(rendered.contains("File Picker"));
+    }
+}

@@ -1,0 +1,2692 @@
+use regex::Regex;
+use smallvec::SmallVec;
+use velix_core::{
+    movement, search, textobject, AstObjectKind, Direction, Document, Range, Selection,
+    TextObjectType, Transaction,
+};
+
+use crate::ex::{parse_ex_command, ExCommand};
+use crate::key::{KeyCode, KeyEvent};
+use crate::mode::Mode;
+use crate::registers::{RegisterContent, Registers};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowDir {
+    Left,
+    Down,
+    Up,
+    Right,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EditorEffect {
+    StatusMessage(String),
+    OpenFilePicker,
+    OpenBufferPicker,
+    OpenGrepPicker,
+    OpenDiagnosticsPicker,
+    OpenSymbolPicker,
+    OpenHelp,
+    LspHover,
+    LspGotoDefinition,
+    LspReferences,
+    LspRename,
+    LspCodeAction,
+    LspCompletion,
+    LspInfo,
+    NextDiagnostic,
+    PrevDiagnostic,
+    Save { path: Option<String>, quit: bool },
+    Quit { force: bool },
+    EditFile(String),
+    BufferNext,
+    BufferPrev,
+    BufferDelete { force: bool },
+    SplitVertical,
+    SplitHorizontal,
+    WindowFocus(WindowDir),
+    WindowClose,
+    WindowNext,
+    ScrollHalfPageDown,
+    ScrollHalfPageUp,
+    ScrollPageDown,
+    ScrollPageUp,
+    CenterView,
+    TopView,
+    BottomView,
+    SetOption { name: String, value: Option<String> },
+    SetTheme(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Operator {
+    Delete,
+    Change,
+    Yank,
+    Indent,
+    Dedent,
+    Lowercase,
+    Uppercase,
+    ToggleCase,
+}
+
+impl Operator {
+    fn symbol(self) -> &'static str {
+        match self {
+            Operator::Delete => "d",
+            Operator::Change => "c",
+            Operator::Yank => "y",
+            Operator::Indent => ">",
+            Operator::Dedent => "<",
+            Operator::Lowercase => "gu",
+            Operator::Uppercase => "gU",
+            Operator::ToggleCase => "g~",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrefixKey {
+    G,
+    Space,
+    LeftBracket,
+    RightBracket,
+    Z,
+    CtrlW,
+    TextObject(TextObjectType),
+    Find { dir: Direction, till: bool },
+    ReplaceChar,
+    SetMark,
+    JumpMark { line_start: bool },
+}
+
+#[derive(Debug, Default, Clone)]
+struct Pending {
+    count1: Option<usize>,
+    register: Option<char>,
+    awaiting_register: bool,
+    operator: Option<Operator>,
+    count2: Option<usize>,
+    prefix: Option<PrefixKey>,
+}
+
+impl Pending {
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    fn effective_count(&self) -> usize {
+        self.count1.unwrap_or(1) * self.count2.unwrap_or(1)
+    }
+
+    fn has_explicit_count(&self) -> bool {
+        self.count1.is_some() || self.count2.is_some()
+    }
+
+    fn push_digit(&mut self, d: usize) {
+        let slot = if self.operator.is_some() {
+            &mut self.count2
+        } else {
+            &mut self.count1
+        };
+        let next = slot.unwrap_or(0).saturating_mul(10).saturating_add(d);
+        *slot = Some(next.min(100_000));
+    }
+
+    fn display(&self) -> String {
+        let mut s = String::new();
+        if self.awaiting_register {
+            s.push('"');
+        } else if let Some(r) = self.register {
+            s.push('"');
+            s.push(r);
+        }
+        if let Some(c) = self.count1 {
+            s.push_str(&c.to_string());
+        }
+        if let Some(op) = self.operator {
+            s.push_str(op.symbol());
+        }
+        if let Some(c) = self.count2 {
+            s.push_str(&c.to_string());
+        }
+        if let Some(p) = self.prefix {
+            match p {
+                PrefixKey::G => s.push('g'),
+                PrefixKey::Space => s.push_str("<Space>"),
+                PrefixKey::LeftBracket => s.push('['),
+                PrefixKey::RightBracket => s.push(']'),
+                PrefixKey::Z => s.push('z'),
+                PrefixKey::CtrlW => s.push_str("<C-w>"),
+                PrefixKey::TextObject(TextObjectType::Inside) => s.push('i'),
+                PrefixKey::TextObject(TextObjectType::Around) => s.push('a'),
+                PrefixKey::Find {
+                    dir: Direction::Forward,
+                    till: false,
+                } => s.push('f'),
+                PrefixKey::Find {
+                    dir: Direction::Backward,
+                    till: false,
+                } => s.push('F'),
+                PrefixKey::Find {
+                    dir: Direction::Forward,
+                    till: true,
+                } => s.push('t'),
+                PrefixKey::Find {
+                    dir: Direction::Backward,
+                    till: true,
+                } => s.push('T'),
+                PrefixKey::ReplaceChar => s.push('r'),
+                PrefixKey::SetMark => s.push('m'),
+                PrefixKey::JumpMark { line_start: true } => s.push('\''),
+                PrefixKey::JumpMark { line_start: false } => s.push('`'),
+            }
+        }
+        s
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LastFind {
+    ch: char,
+    dir: Direction,
+    till: bool,
+}
+
+#[derive(Debug, Clone)]
+enum TextObjectTarget {
+    Word { long: bool },
+    Paragraph,
+    Pair(char, char),
+    Quote(char),
+    Ast(AstObjectKind),
+}
+
+#[derive(Debug, Clone)]
+enum MotionSpec {
+    Left,
+    Right,
+    Down,
+    Up,
+    WordForward { long: bool },
+    WordBackward { long: bool },
+    WordEnd { long: bool },
+    PrevWordEnd { long: bool },
+    LineStart,
+    FirstNonWhitespace,
+    LineEnd,
+    DocStart,
+    DocEnd { explicit_line: Option<usize> },
+    MatchingBracket,
+    ParagraphForward,
+    ParagraphBackward,
+    FindChar { ch: char, dir: Direction, till: bool },
+    AstJump { kind: AstObjectKind, forward: bool },
+    Mark { name: char, line_start: bool },
+}
+
+/// Core Vim modal state machine that executes all edits as Helix-engine `Transaction`s
+/// across all active cursors in `Document::selection`.
+pub struct VimEngine {
+    pub mode: Mode,
+    pub registers: Registers,
+    pub prompt_buffer: String,
+    pub last_search: String,
+    pub last_search_forward: bool,
+    pub search_highlight_active: bool,
+    pub tabstop: usize,
+    pending: Pending,
+    last_find: Option<LastFind>,
+    goal_col: Option<usize>,
+    /// Visual-block anchor `(line, col)` for `<C-v>` multi-cursor block expansion.
+    visual_block_origin: Option<(usize, usize)>,
+    /// Dot-repeat (`.`) recording of the last repeatable keystroke sequence.
+    recording_repeat: Vec<KeyEvent>,
+    is_recording: bool,
+    last_repeat: Vec<KeyEvent>,
+    replaying_repeat: bool,
+    /// Last visual selection for `gv`
+    last_visual: Option<(Mode, Selection)>,
+}
+
+impl Default for VimEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VimEngine {
+    pub fn new() -> Self {
+        Self {
+            mode: Mode::Normal,
+            registers: Registers::new(),
+            prompt_buffer: String::new(),
+            last_search: String::new(),
+            last_search_forward: true,
+            search_highlight_active: false,
+            tabstop: 4,
+            pending: Pending::default(),
+            last_find: None,
+            goal_col: None,
+            visual_block_origin: None,
+            recording_repeat: Vec::new(),
+            is_recording: false,
+            last_repeat: Vec::new(),
+            replaying_repeat: false,
+            last_visual: None,
+        }
+    }
+
+    pub fn pending_display(&self) -> String {
+        self.pending.display()
+    }
+
+    /// Returns Helix-style Which-Key popup hints when a prefix or operator is pending.
+    pub fn which_key_hints(&self) -> Option<(&'static str, Vec<(&'static str, &'static str)>)> {
+        if self.mode != Mode::Normal && !self.mode.is_visual() {
+            return None;
+        }
+        if let Some(prefix) = self.pending.prefix {
+            return match prefix {
+                PrefixKey::Space => Some((
+                    "Space (Helix Leader)",
+                    vec![
+                        ("f", "Fuzzy file picker"),
+                        ("b", "Buffer picker"),
+                        ("/", "Global grep search"),
+                        ("s", "Document symbols (Tree-sitter/LSP)"),
+                        ("d", "Diagnostics picker"),
+                        ("k", "LSP Hover documentation"),
+                        ("r", "LSP Rename symbol"),
+                        ("a", "LSP Code action"),
+                        ("?", "Keybinding help"),
+                    ],
+                )),
+                PrefixKey::G => Some((
+                    "Goto / Case (g)",
+                    vec![
+                        ("g", "Go to first line"),
+                        ("d", "LSP Go to definition"),
+                        ("r", "LSP Find references"),
+                        ("e", "Previous word end"),
+                        ("v", "Reselect last Visual"),
+                        ("u", "Lowercase operator"),
+                        ("U", "Uppercase operator"),
+                        ("~", "Toggle case operator"),
+                    ],
+                )),
+                PrefixKey::LeftBracket => Some((
+                    "Previous ([)",
+                    vec![
+                        ("f", "Previous function (Tree-sitter)"),
+                        ("c", "Previous class/struct (Tree-sitter)"),
+                        ("d", "Previous diagnostic (LSP)"),
+                    ],
+                )),
+                PrefixKey::RightBracket => Some((
+                    "Next (])",
+                    vec![
+                        ("f", "Next function (Tree-sitter)"),
+                        ("c", "Next class/struct (Tree-sitter)"),
+                        ("d", "Next diagnostic (LSP)"),
+                    ],
+                )),
+                PrefixKey::CtrlW => Some((
+                    "Window (<C-w>)",
+                    vec![
+                        ("v", "Vertical split"),
+                        ("s", "Horizontal split"),
+                        ("h/j/k/l", "Focus split"),
+                        ("w", "Cycle split"),
+                        ("q", "Close split"),
+                    ],
+                )),
+                PrefixKey::TextObject(t) => Some((
+                    if t == TextObjectType::Inside {
+                        "Inside Text Object (i)"
+                    } else {
+                        "Around Text Object (a)"
+                    },
+                    vec![
+                        ("w / W", "Word / WORD"),
+                        ("\" / ' / `", "Quotes"),
+                        ("( / { / [ / <", "Delimiters"),
+                        ("p", "Paragraph"),
+                        ("f", "Function (Tree-sitter AST)"),
+                        ("c", "Class / Struct (Tree-sitter AST)"),
+                        ("a", "Parameter / Arg (Tree-sitter AST)"),
+                        ("m", "Comment (Tree-sitter AST)"),
+                    ],
+                )),
+                PrefixKey::Z => Some((
+                    "View (z)",
+                    vec![
+                        ("z", "Center cursor on screen"),
+                        ("t", "Cursor to top of screen"),
+                        ("b", "Cursor to bottom of screen"),
+                    ],
+                )),
+                _ => None,
+            };
+        }
+        if let Some(op) = self.pending.operator {
+            let title = match op {
+                Operator::Delete => "Delete Operator (d)",
+                Operator::Change => "Change Operator (c)",
+                Operator::Yank => "Yank Operator (y)",
+                Operator::Indent => "Indent Operator (>)",
+                Operator::Dedent => "Dedent Operator (<)",
+                _ => "Operator",
+            };
+            return Some((
+                title,
+                vec![
+                    ("w / e / b / $", "Motion (word / end / back / EOL)"),
+                    ("i / a", "Inside / Around text object"),
+                    ("d / c / y", "Double key for whole line"),
+                    ("f / t", "Find / till character"),
+                    ("%", "Matching bracket"),
+                ],
+            ));
+        }
+        None
+    }
+
+    pub fn handle_key(&mut self, doc: &mut Document, key: KeyEvent) -> Vec<EditorEffect> {
+        let mut effects = Vec::new();
+        match self.mode {
+            Mode::Insert => self.handle_insert(doc, key, &mut effects),
+            Mode::Replace => self.handle_replace_mode(doc, key, &mut effects),
+            Mode::Command => self.handle_command_prompt(doc, key, &mut effects),
+            Mode::Search { forward } => self.handle_search_prompt(doc, key, forward, &mut effects),
+            Mode::MultiCursorRegex { split } => {
+                self.handle_multicursor_prompt(doc, key, split, &mut effects)
+            }
+            Mode::Normal | Mode::Visual | Mode::VisualLine | Mode::VisualBlock => {
+                self.handle_normal_or_visual(doc, key, &mut effects)
+            }
+        }
+        effects
+    }
+
+    fn begin_repeat_recording(&mut self, initial_keys: &[KeyEvent]) {
+        if !self.replaying_repeat {
+            self.recording_repeat.clear();
+            self.recording_repeat.extend_from_slice(initial_keys);
+            self.is_recording = true;
+        }
+    }
+
+    fn finish_repeat_recording(&mut self) {
+        if !self.replaying_repeat && self.is_recording {
+            self.last_repeat = self.recording_repeat.clone();
+            self.is_recording = false;
+        }
+    }
+
+    fn handle_insert(
+        &mut self,
+        doc: &mut Document,
+        key: KeyEvent,
+        effects: &mut Vec<EditorEffect>,
+    ) {
+        if self.is_recording && !self.replaying_repeat {
+            self.recording_repeat.push(key);
+        }
+
+        match (key.code, key.ctrl, key.alt) {
+            (KeyCode::Esc, _, _) | (KeyCode::Char('c'), true, false) => {
+                doc.end_undo_group();
+                self.mode = Mode::Normal;
+                // Vim convention: leaving insert mode steps cursor 1 char left on same line if not at line start
+                let slice = doc.text.slice(..);
+                doc.selection = doc.selection.clone().transform(|r| {
+                    let pos = r.head.min(slice.len_chars());
+                    let line_start = movement::move_line_start(slice, pos);
+                    let new_pos = if pos > line_start { pos - 1 } else { pos };
+                    Range::point(movement::clamp_normal_pos(slice, new_pos))
+                });
+                self.finish_repeat_recording();
+            }
+            (KeyCode::Char(' '), true, false) => {
+                effects.push(EditorEffect::LspCompletion);
+            }
+            (KeyCode::Enter, _, _) => {
+                // Auto-indent matching current line's leading whitespace!
+                let tx = Transaction::change_by_selection(&doc.text, &doc.selection, |r| {
+                    let slice = doc.text.slice(..);
+                    let pos = r.head.min(slice.len_chars());
+                    let line_idx = slice.char_to_line(pos);
+                    let line_start = slice.line_to_char(line_idx);
+                    let mut indent = String::new();
+                    for idx in line_start..pos {
+                        let c = slice.char(idx);
+                        if c == ' ' || c == '\t' {
+                            indent.push(c);
+                        } else {
+                            break;
+                        }
+                    }
+                    // Extra indent after `{`, `(`, `[`, `:`
+                    if pos > line_start {
+                        let prev = slice.char(pos - 1);
+                        if matches!(prev, '{' | '(' | '[' | ':') {
+                            indent.push_str(&" ".repeat(self.tabstop));
+                        }
+                    }
+                    (pos, pos, Some(format!("\n{indent}")))
+                });
+                let new_sel = doc.selection.map(&tx.changes);
+                doc.commit(tx.with_selection(new_sel));
+            }
+            (KeyCode::Tab, _, _) => {
+                let spaces = " ".repeat(self.tabstop);
+                let tx = Transaction::insert(&doc.text, &doc.selection, &spaces);
+                doc.commit(tx);
+            }
+            (KeyCode::Backspace, _, _) | (KeyCode::Char('h'), true, false) => {
+                let tx = Transaction::change_by_selection(&doc.text, &doc.selection, |r| {
+                    let pos = r.head.min(doc.text.len_chars());
+                    if pos > 0 {
+                        (pos - 1, pos, None)
+                    } else {
+                        (pos, pos, None)
+                    }
+                });
+                let new_sel = doc.selection.map(&tx.changes);
+                doc.commit(tx.with_selection(new_sel));
+            }
+            (KeyCode::Delete, _, _) => {
+                let len = doc.text.len_chars();
+                let tx = Transaction::change_by_selection(&doc.text, &doc.selection, |r| {
+                    let pos = r.head.min(len);
+                    if pos < len {
+                        (pos, pos + 1, None)
+                    } else {
+                        (pos, pos, None)
+                    }
+                });
+                let new_sel = doc.selection.map(&tx.changes);
+                doc.commit(tx.with_selection(new_sel));
+            }
+            (KeyCode::Char('w'), true, false) => {
+                // Ctrl-w in Insert mode deletes previous word
+                let tx = Transaction::change_by_selection(&doc.text, &doc.selection, |r| {
+                    let pos = r.head.min(doc.text.len_chars());
+                    let prev = movement::move_prev_word_start(doc.text.slice(..), pos, false, 1);
+                    (prev, pos, None)
+                });
+                let new_sel = doc.selection.map(&tx.changes);
+                doc.commit(tx.with_selection(new_sel));
+            }
+            (KeyCode::Left, _, _) => {
+                let slice = doc.text.slice(..);
+                doc.selection = doc.selection.clone().transform(|r| {
+                    Range::point(movement::move_horizontally(
+                        slice,
+                        r.head,
+                        Direction::Backward,
+                        1,
+                        true,
+                    ))
+                });
+            }
+            (KeyCode::Right, _, _) => {
+                let slice = doc.text.slice(..);
+                doc.selection = doc.selection.clone().transform(|r| {
+                    Range::point(movement::move_horizontally(
+                        slice,
+                        r.head,
+                        Direction::Forward,
+                        1,
+                        true,
+                    ))
+                });
+            }
+            (KeyCode::Up, _, _) => {
+                let slice = doc.text.slice(..);
+                doc.selection = doc.selection.clone().transform(|r| {
+                    let (p, _) =
+                        movement::move_vertically(slice, r.head, Direction::Backward, 1, None, true);
+                    Range::point(p)
+                });
+            }
+            (KeyCode::Down, _, _) => {
+                let slice = doc.text.slice(..);
+                doc.selection = doc.selection.clone().transform(|r| {
+                    let (p, _) =
+                        movement::move_vertically(slice, r.head, Direction::Forward, 1, None, true);
+                    Range::point(p)
+                });
+            }
+            (KeyCode::Char(c), false, false) => {
+                let mut buf = [0u8; 4];
+                let s = c.encode_utf8(&mut buf);
+                let tx = Transaction::insert(&doc.text, &doc.selection, s);
+                doc.commit(tx);
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_replace_mode(&mut self, doc: &mut Document, key: KeyEvent, _effects: &mut Vec<EditorEffect>) {
+        match key.code {
+            KeyCode::Esc => {
+                doc.end_undo_group();
+                self.mode = Mode::Normal;
+            }
+            KeyCode::Char(c) if !key.ctrl && !key.alt => {
+                let len = doc.text.len_chars();
+                let s = c.to_string();
+                let tx = Transaction::change_by_selection(&doc.text, &doc.selection, |r| {
+                    let pos = r.head.min(len);
+                    let end = if pos < len && doc.text.char(pos) != '\n' {
+                        pos + 1
+                    } else {
+                        pos
+                    };
+                    (pos, end, Some(s.clone()))
+                });
+                let new_sel = doc.selection.map(&tx.changes);
+                doc.commit(tx.with_selection(new_sel));
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_command_prompt(
+        &mut self,
+        doc: &mut Document,
+        key: KeyEvent,
+        effects: &mut Vec<EditorEffect>,
+    ) {
+        match key.code {
+            KeyCode::Esc => {
+                self.prompt_buffer.clear();
+                self.mode = Mode::Normal;
+            }
+            KeyCode::Backspace => {
+                if self.prompt_buffer.pop().is_none() {
+                    self.mode = Mode::Normal;
+                }
+            }
+            KeyCode::Enter => {
+                let cmd_str = std::mem::take(&mut self.prompt_buffer);
+                self.mode = Mode::Normal;
+                self.execute_ex_command(doc, &cmd_str, effects);
+            }
+            KeyCode::Char(c) if !key.ctrl && !key.alt => {
+                self.prompt_buffer.push(c);
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_search_prompt(
+        &mut self,
+        doc: &mut Document,
+        key: KeyEvent,
+        forward: bool,
+        effects: &mut Vec<EditorEffect>,
+    ) {
+        match key.code {
+            KeyCode::Esc => {
+                self.prompt_buffer.clear();
+                self.mode = Mode::Normal;
+            }
+            KeyCode::Backspace => {
+                if self.prompt_buffer.pop().is_none() {
+                    self.mode = Mode::Normal;
+                }
+            }
+            KeyCode::Enter => {
+                let pattern = std::mem::take(&mut self.prompt_buffer);
+                self.mode = Mode::Normal;
+                if !pattern.is_empty() {
+                    self.last_search = pattern;
+                    self.last_search_forward = forward;
+                    self.search_highlight_active = true;
+                    self.jump_search_match(doc, forward, effects);
+                }
+            }
+            KeyCode::Char(c) if !key.ctrl && !key.alt => {
+                self.prompt_buffer.push(c);
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_multicursor_prompt(
+        &mut self,
+        doc: &mut Document,
+        key: KeyEvent,
+        split: bool,
+        effects: &mut Vec<EditorEffect>,
+    ) {
+        match key.code {
+            KeyCode::Esc => {
+                self.prompt_buffer.clear();
+                self.mode = Mode::Visual;
+            }
+            KeyCode::Backspace => {
+                if self.prompt_buffer.pop().is_none() {
+                    self.mode = Mode::Visual;
+                }
+            }
+            KeyCode::Enter => {
+                let pattern = std::mem::take(&mut self.prompt_buffer);
+                let result = if split {
+                    search::split_selection_on_regex(doc.text.slice(..), &doc.selection, &pattern)
+                } else {
+                    search::select_regex_in_selection(doc.text.slice(..), &doc.selection, &pattern)
+                };
+                match result {
+                    Ok(Some(new_sel)) => {
+                        let count = new_sel.len();
+                        doc.selection = new_sel;
+                        self.mode = Mode::Visual;
+                        effects.push(EditorEffect::StatusMessage(format!(
+                            "Helix engine: {count} selection(s) active"
+                        )));
+                    }
+                    Ok(None) => {
+                        self.mode = Mode::Normal;
+                        effects.push(EditorEffect::StatusMessage(format!(
+                            "No matches for /{pattern}/ inside selection"
+                        )));
+                    }
+                    Err(e) => {
+                        self.mode = Mode::Normal;
+                        effects.push(EditorEffect::StatusMessage(format!("Invalid regex: {e}")));
+                    }
+                }
+            }
+            KeyCode::Char(c) if !key.ctrl && !key.alt => {
+                self.prompt_buffer.push(c);
+            }
+            _ => {}
+        }
+    }
+
+    fn execute_ex_command(
+        &mut self,
+        doc: &mut Document,
+        input: &str,
+        effects: &mut Vec<EditorEffect>,
+    ) {
+        match parse_ex_command(input) {
+            ExCommand::Write { path } => effects.push(EditorEffect::Save { path, quit: false }),
+            ExCommand::Quit { force } => effects.push(EditorEffect::Quit { force }),
+            ExCommand::WriteQuit { path } => effects.push(EditorEffect::Save { path, quit: true }),
+            ExCommand::Edit { path } => effects.push(EditorEffect::EditFile(path)),
+            ExCommand::BufferNext => effects.push(EditorEffect::BufferNext),
+            ExCommand::BufferPrev => effects.push(EditorEffect::BufferPrev),
+            ExCommand::BufferDelete { force } => {
+                effects.push(EditorEffect::BufferDelete { force })
+            }
+            ExCommand::BufferList => effects.push(EditorEffect::OpenBufferPicker),
+            ExCommand::GotoLine(line) => {
+                let pos = movement::move_to_line(doc.text.slice(..), line);
+                doc.selection = Selection::point(pos);
+            }
+            ExCommand::Substitute {
+                all_lines,
+                pattern,
+                replacement,
+                global,
+            } => {
+                self.execute_substitute(doc, all_lines, &pattern, &replacement, global, effects);
+            }
+            ExCommand::SetOption { name, value } => {
+                if name == "tabstop" || name == "ts" {
+                    if let Some(Ok(n)) = value.as_ref().map(|v| v.parse::<usize>()) {
+                        self.tabstop = n.clamp(1, 16);
+                    }
+                }
+                effects.push(EditorEffect::SetOption { name, value });
+            }
+            ExCommand::Theme(name) => effects.push(EditorEffect::SetTheme(name)),
+            ExCommand::LspInfo => effects.push(EditorEffect::LspInfo),
+            ExCommand::Help => effects.push(EditorEffect::OpenHelp),
+            ExCommand::Unknown(msg) => {
+                if !msg.is_empty() {
+                    effects.push(EditorEffect::StatusMessage(msg));
+                }
+            }
+        }
+    }
+
+    fn execute_substitute(
+        &mut self,
+        doc: &mut Document,
+        all_lines: bool,
+        pattern: &str,
+        replacement: &str,
+        global: bool,
+        effects: &mut Vec<EditorEffect>,
+    ) {
+        let re = match Regex::new(pattern) {
+            Ok(r) => r,
+            Err(e) => {
+                effects.push(EditorEffect::StatusMessage(format!("Invalid regex: {e}")));
+                return;
+            }
+        };
+
+        let slice = doc.text.slice(..);
+        let line_range = if all_lines {
+            0..movement::effective_line_count(slice)
+        } else {
+            let cur = slice.char_to_line(
+                doc.selection
+                    .primary()
+                    .cursor(slice)
+                    .min(slice.len_chars().saturating_sub(1)),
+            );
+            cur..(cur + 1)
+        };
+
+        let mut edits = Vec::new();
+        let mut count = 0usize;
+        for line_idx in line_range {
+            let start_char = slice.line_to_char(line_idx);
+            let len = movement::line_len_no_newline(slice, line_idx);
+            let line_text = slice.slice(start_char..start_char + len).to_string();
+            let base_byte = slice.char_to_byte(start_char);
+
+            for m in re.find_iter(&line_text) {
+                let ms = slice.byte_to_char(base_byte + m.start());
+                let me = slice.byte_to_char(base_byte + m.end());
+                let rep = re
+                    .replace(m.as_str(), replacement)
+                    .into_owned();
+                edits.push((ms, me, Some(rep)));
+                count += 1;
+                if !global {
+                    break;
+                }
+            }
+        }
+
+        if edits.is_empty() {
+            effects.push(EditorEffect::StatusMessage(format!(
+                "Pattern not found: {pattern}"
+            )));
+        } else {
+            let tx = Transaction::change(&doc.text, edits);
+            doc.commit(tx);
+            effects.push(EditorEffect::StatusMessage(format!(
+                "{count} substitution(s) applied"
+            )));
+        }
+    }
+
+    fn jump_search_match(
+        &mut self,
+        doc: &mut Document,
+        forward: bool,
+        effects: &mut Vec<EditorEffect>,
+    ) {
+        if self.last_search.is_empty() {
+            return;
+        }
+        let dir = if forward {
+            Direction::Forward
+        } else {
+            Direction::Backward
+        };
+        let pos = doc.selection.primary().cursor(doc.text.slice(..));
+        match search::find_regex_match(doc.text.slice(..), &self.last_search, pos, dir) {
+            Ok(Some((start, _end))) => {
+                doc.selection = Selection::point(start);
+            }
+            Ok(None) => {
+                effects.push(EditorEffect::StatusMessage(format!(
+                    "Pattern not found: {}",
+                    self.last_search
+                )));
+            }
+            Err(e) => {
+                effects.push(EditorEffect::StatusMessage(format!("Invalid regex: {e}")));
+            }
+        }
+    }
+
+    fn handle_normal_or_visual(
+        &mut self,
+        doc: &mut Document,
+        key: KeyEvent,
+        effects: &mut Vec<EditorEffect>,
+    ) {
+        // Esc always cancels pending state / visual mode / search highlight
+        if key.code == KeyCode::Esc {
+            self.pending.clear();
+            self.visual_block_origin = None;
+            if self.mode.is_visual() {
+                self.last_visual = Some((self.mode, doc.selection.clone()));
+                self.mode = Mode::Normal;
+                let slice = doc.text.slice(..);
+                doc.selection = doc.selection.clone().transform(|r| {
+                    Range::point(movement::clamp_normal_pos(slice, r.cursor(slice)))
+                });
+            } else if doc.selection.len() > 1 {
+                doc.selection = doc.selection.clone().into_single();
+            } else {
+                self.search_highlight_active = false;
+            }
+            return;
+        }
+
+        // Handle awaiting register name `"x`
+        if self.pending.awaiting_register {
+            self.pending.awaiting_register = false;
+            if let KeyCode::Char(c) = key.code {
+                self.pending.register = Some(c);
+            }
+            return;
+        }
+
+        // Handle active prefix keys (`g`, `<Space>`, `[`, `]`, `z`, `<C-w>`, `i`/`a` text obj, `f`/`t`, `r`, `m`, `'`)
+        if let Some(prefix) = self.pending.prefix {
+            self.handle_prefix(doc, prefix, key, effects);
+            return;
+        }
+
+        // Control & Alt Helix-powered shortcuts (available in Normal and Visual)
+        if key.ctrl && !key.alt {
+            match key.code {
+                KeyCode::Char('r') => {
+                    self.pending.clear();
+                    if doc.redo() {
+                        effects.push(EditorEffect::StatusMessage("Redo".into()));
+                    } else {
+                        effects.push(EditorEffect::StatusMessage("Already at newest change".into()));
+                    }
+                    return;
+                }
+                KeyCode::Char('n') => {
+                    // Helix/VSCode native multi-cursor: add next occurrence!
+                    self.pending.clear();
+                    doc.selection = search::add_next_occurrence(doc.text.slice(..), &doc.selection);
+                    self.mode = Mode::Visual;
+                    effects.push(EditorEffect::StatusMessage(format!(
+                        "{} cursor(s)",
+                        doc.selection.len()
+                    )));
+                    return;
+                }
+                KeyCode::Char('v') => {
+                    // Enter Visual Block mode (Helix multi-cursor rectangle!)
+                    self.pending.clear();
+                    let slice = doc.text.slice(..);
+                    let pos = doc.selection.primary().cursor(slice);
+                    let line = slice.char_to_line(pos.min(slice.len_chars().saturating_sub(1)));
+                    let col = pos.saturating_sub(slice.line_to_char(line));
+                    self.visual_block_origin = Some((line, col));
+                    self.mode = Mode::VisualBlock;
+                    doc.selection = Selection::single(pos, (pos + 1).min(slice.len_chars()));
+                    return;
+                }
+                KeyCode::Char('w') => {
+                    self.pending.prefix = Some(PrefixKey::CtrlW);
+                    return;
+                }
+                KeyCode::Char('d') => {
+                    self.pending.clear();
+                    effects.push(EditorEffect::ScrollHalfPageDown);
+                    return;
+                }
+                KeyCode::Char('u') => {
+                    self.pending.clear();
+                    effects.push(EditorEffect::ScrollHalfPageUp);
+                    return;
+                }
+                KeyCode::Char('f') => {
+                    self.pending.clear();
+                    effects.push(EditorEffect::ScrollPageDown);
+                    return;
+                }
+                KeyCode::Char('b') => {
+                    self.pending.clear();
+                    effects.push(EditorEffect::ScrollPageUp);
+                    return;
+                }
+                _ => return,
+            }
+        }
+
+        if key.alt && !key.ctrl {
+            match key.code {
+                KeyCode::Char('j') => {
+                    // Add cursor on line below (Helix C!)
+                    self.add_cursor_vertical(doc, Direction::Forward);
+                    effects.push(EditorEffect::StatusMessage(format!(
+                        "{} cursor(s)",
+                        doc.selection.len()
+                    )));
+                    return;
+                }
+                KeyCode::Char('k') => {
+                    // Add cursor on line above (Helix Alt-C!)
+                    self.add_cursor_vertical(doc, Direction::Backward);
+                    effects.push(EditorEffect::StatusMessage(format!(
+                        "{} cursor(s)",
+                        doc.selection.len()
+                    )));
+                    return;
+                }
+                KeyCode::Char('o') => {
+                    // Helix Tree-sitter AST expand selection!
+                    if let Some(syntax) = &doc.syntax {
+                        let new_sel = doc.selection.clone().transform(|r| {
+                            if let Some((a, b)) = syntax.expand_selection(&doc.text, r.from(), r.to()) {
+                                Range::new(a, b)
+                            } else {
+                                r
+                            }
+                        });
+                        doc.selection = new_sel;
+                        self.mode = Mode::Visual;
+                    }
+                    return;
+                }
+                KeyCode::Char('i') => {
+                    // Helix Tree-sitter AST shrink selection!
+                    if let Some(syntax) = &doc.syntax {
+                        let new_sel = doc.selection.clone().transform(|r| {
+                            if let Some((a, b)) = syntax.shrink_selection(&doc.text, r.from(), r.to()) {
+                                Range::new(a, b)
+                            } else {
+                                r
+                            }
+                        });
+                        doc.selection = new_sel;
+                    }
+                    return;
+                }
+                KeyCode::Char(',') => {
+                    // Helix `,`: collapse to primary cursor
+                    doc.selection = doc.selection.clone().into_single();
+                    return;
+                }
+                _ => return,
+            }
+        }
+
+        let KeyCode::Char(c) = key.code else {
+            // Arrow keys & navigation keys in Normal/Visual
+            match key.code {
+                KeyCode::Left => self.dispatch_motion(doc, MotionSpec::Left, effects),
+                KeyCode::Right => self.dispatch_motion(doc, MotionSpec::Right, effects),
+                KeyCode::Down => self.dispatch_motion(doc, MotionSpec::Down, effects),
+                KeyCode::Up => self.dispatch_motion(doc, MotionSpec::Up, effects),
+                KeyCode::Home => self.dispatch_motion(doc, MotionSpec::LineStart, effects),
+                KeyCode::End => self.dispatch_motion(doc, MotionSpec::LineEnd, effects),
+                KeyCode::PageDown => effects.push(EditorEffect::ScrollPageDown),
+                KeyCode::PageUp => effects.push(EditorEffect::ScrollPageUp),
+                _ => {}
+            }
+            return;
+        };
+
+        // Digits build counts (except '0' when no count is active -> LineStart motion!)
+        if c.is_ascii_digit() {
+            let d = (c as u8 - b'0') as usize;
+            let in_count = if self.pending.operator.is_some() {
+                self.pending.count2.is_some()
+            } else {
+                self.pending.count1.is_some()
+            };
+            if d > 0 || in_count {
+                self.pending.push_digit(d);
+                return;
+            }
+        }
+
+        // Visual-mode specific operators & Helix multi-cursor regex commands
+        if self.mode.is_visual() {
+            match c {
+                'd' | 'x' => {
+                    self.apply_operator_visual(doc, Operator::Delete, effects);
+                    return;
+                }
+                'c' => {
+                    self.apply_operator_visual(doc, Operator::Change, effects);
+                    return;
+                }
+                'y' => {
+                    self.apply_operator_visual(doc, Operator::Yank, effects);
+                    return;
+                }
+                '>' => {
+                    self.apply_operator_visual(doc, Operator::Indent, effects);
+                    return;
+                }
+                '<' => {
+                    self.apply_operator_visual(doc, Operator::Dedent, effects);
+                    return;
+                }
+                '~' => {
+                    self.apply_operator_visual(doc, Operator::ToggleCase, effects);
+                    return;
+                }
+                'u' => {
+                    self.apply_operator_visual(doc, Operator::Lowercase, effects);
+                    return;
+                }
+                'U' => {
+                    self.apply_operator_visual(doc, Operator::Uppercase, effects);
+                    return;
+                }
+                'I' if self.mode == Mode::VisualBlock => {
+                    // Insert at start of every block cursor!
+                    self.mode = Mode::Insert;
+                    self.visual_block_origin = None;
+                    doc.selection = doc.selection.clone().transform(|r| Range::point(r.from()));
+                    doc.begin_undo_group();
+                    return;
+                }
+                'A' if self.mode == Mode::VisualBlock => {
+                    // Append at end of every block cursor!
+                    self.mode = Mode::Insert;
+                    self.visual_block_origin = None;
+                    doc.selection = doc.selection.clone().transform(|r| Range::point(r.to()));
+                    doc.begin_undo_group();
+                    return;
+                }
+                's' => {
+                    // Helix iconic `s`: select all regex matches inside selection!
+                    self.prompt_buffer.clear();
+                    self.mode = Mode::MultiCursorRegex { split: false };
+                    return;
+                }
+                'S' => {
+                    // Helix iconic `S`: split selection on regex!
+                    self.prompt_buffer.clear();
+                    self.mode = Mode::MultiCursorRegex { split: true };
+                    return;
+                }
+                'o' => {
+                    // Flip anchor/head of selection
+                    doc.selection = doc.selection.clone().transform(|r| r.flip());
+                    return;
+                }
+                'i' => {
+                    self.pending.prefix = Some(PrefixKey::TextObject(TextObjectType::Inside));
+                    return;
+                }
+                'a' => {
+                    self.pending.prefix = Some(PrefixKey::TextObject(TextObjectType::Around));
+                    return;
+                }
+                'p' | 'P' => {
+                    // Replace visual selection with register
+                    self.paste_over_visual(doc, effects);
+                    return;
+                }
+                'v' if self.mode == Mode::Visual => {
+                    self.mode = Mode::Normal;
+                    let slice = doc.text.slice(..);
+                    doc.selection = doc.selection.clone().transform(|r| {
+                        Range::point(movement::clamp_normal_pos(slice, r.cursor(slice)))
+                    });
+                    return;
+                }
+                'V' if self.mode == Mode::VisualLine => {
+                    self.mode = Mode::Normal;
+                    let slice = doc.text.slice(..);
+                    doc.selection = doc.selection.clone().transform(|r| {
+                        Range::point(movement::clamp_normal_pos(slice, r.cursor(slice)))
+                    });
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        // Operator-pending doubled keys (`dd`, `cc`, `yy`, `>>`, `<<`) & `i`/`a` text objects
+        if let Some(op) = self.pending.operator {
+            match (op, c) {
+                (Operator::Delete, 'd')
+                | (Operator::Change, 'c')
+                | (Operator::Yank, 'y')
+                | (Operator::Indent, '>')
+                | (Operator::Dedent, '<') => {
+                    self.apply_linewise_operator(doc, op, effects);
+                    return;
+                }
+                (_, 'i') => {
+                    self.pending.prefix = Some(PrefixKey::TextObject(TextObjectType::Inside));
+                    return;
+                }
+                (_, 'a') => {
+                    self.pending.prefix = Some(PrefixKey::TextObject(TextObjectType::Around));
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        // Main Normal (and shared Visual motion) dispatch
+        match c {
+            // Register prefix
+            '"' => {
+                self.pending.awaiting_register = true;
+            }
+            // Prefixes
+            ' ' if self.pending.operator.is_none() => {
+                self.pending.prefix = Some(PrefixKey::Space);
+            }
+            'g' => {
+                self.pending.prefix = Some(PrefixKey::G);
+            }
+            '[' => {
+                self.pending.prefix = Some(PrefixKey::LeftBracket);
+            }
+            ']' => {
+                self.pending.prefix = Some(PrefixKey::RightBracket);
+            }
+            'z' if self.pending.operator.is_none() => {
+                self.pending.prefix = Some(PrefixKey::Z);
+            }
+            'm' if self.pending.operator.is_none() => {
+                self.pending.prefix = Some(PrefixKey::SetMark);
+            }
+            '\'' => {
+                self.pending.prefix = Some(PrefixKey::JumpMark { line_start: true });
+            }
+            '`' => {
+                self.pending.prefix = Some(PrefixKey::JumpMark { line_start: false });
+            }
+            'f' => {
+                self.pending.prefix = Some(PrefixKey::Find {
+                    dir: Direction::Forward,
+                    till: false,
+                });
+            }
+            'F' => {
+                self.pending.prefix = Some(PrefixKey::Find {
+                    dir: Direction::Backward,
+                    till: false,
+                });
+            }
+            't' => {
+                self.pending.prefix = Some(PrefixKey::Find {
+                    dir: Direction::Forward,
+                    till: true,
+                });
+            }
+            'T' => {
+                self.pending.prefix = Some(PrefixKey::Find {
+                    dir: Direction::Backward,
+                    till: true,
+                });
+            }
+            ';' => {
+                if let Some(lf) = self.last_find {
+                    self.dispatch_motion(
+                        doc,
+                        MotionSpec::FindChar {
+                            ch: lf.ch,
+                            dir: lf.dir,
+                            till: lf.till,
+                        },
+                        effects,
+                    );
+                }
+            }
+            ',' => {
+                if self.pending.operator.is_none() && doc.selection.len() > 1 && self.last_find.is_none() {
+                    // Helix convenience: collapse multi-cursors when no find motion is active
+                    doc.selection = doc.selection.clone().into_single();
+                } else if let Some(lf) = self.last_find {
+                    let rev = match lf.dir {
+                        Direction::Forward => Direction::Backward,
+                        Direction::Backward => Direction::Forward,
+                    };
+                    self.dispatch_motion(
+                        doc,
+                        MotionSpec::FindChar {
+                            ch: lf.ch,
+                            dir: rev,
+                            till: lf.till,
+                        },
+                        effects,
+                    );
+                }
+            }
+
+            // Motions
+            'h' => self.dispatch_motion(doc, MotionSpec::Left, effects),
+            'j' => self.dispatch_motion(doc, MotionSpec::Down, effects),
+            'k' => self.dispatch_motion(doc, MotionSpec::Up, effects),
+            'l' => self.dispatch_motion(doc, MotionSpec::Right, effects),
+            'w' => self.dispatch_motion(doc, MotionSpec::WordForward { long: false }, effects),
+            'W' => self.dispatch_motion(doc, MotionSpec::WordForward { long: true }, effects),
+            'b' => self.dispatch_motion(doc, MotionSpec::WordBackward { long: false }, effects),
+            'B' => self.dispatch_motion(doc, MotionSpec::WordBackward { long: true }, effects),
+            'e' => self.dispatch_motion(doc, MotionSpec::WordEnd { long: false }, effects),
+            'E' => self.dispatch_motion(doc, MotionSpec::WordEnd { long: true }, effects),
+            '0' => self.dispatch_motion(doc, MotionSpec::LineStart, effects),
+            '^' => self.dispatch_motion(doc, MotionSpec::FirstNonWhitespace, effects),
+            '$' => self.dispatch_motion(doc, MotionSpec::LineEnd, effects),
+            'G' => {
+                let explicit = if self.pending.has_explicit_count() {
+                    Some(self.pending.effective_count())
+                } else {
+                    None
+                };
+                self.dispatch_motion(doc, MotionSpec::DocEnd { explicit_line: explicit }, effects);
+            }
+            '%' => self.dispatch_motion(doc, MotionSpec::MatchingBracket, effects),
+            '}' => self.dispatch_motion(doc, MotionSpec::ParagraphForward, effects),
+            '{' => self.dispatch_motion(doc, MotionSpec::ParagraphBackward, effects),
+
+            // Operators (Normal mode)
+            'd' => self.pending.operator = Some(Operator::Delete),
+            'c' => self.pending.operator = Some(Operator::Change),
+            'y' => self.pending.operator = Some(Operator::Yank),
+            '>' => self.pending.operator = Some(Operator::Indent),
+            '<' => self.pending.operator = Some(Operator::Dedent),
+
+            // Helix cursor rotation
+            ')' if self.pending.operator.is_none() => {
+                doc.selection = doc.selection.clone().rotate(1);
+            }
+            '(' if self.pending.operator.is_none() => {
+                doc.selection = doc.selection.clone().rotate(-1);
+            }
+
+            // Shorthand operators
+            'D' => {
+                self.pending.operator = Some(Operator::Delete);
+                self.dispatch_motion(doc, MotionSpec::LineEnd, effects);
+            }
+            'C' => {
+                self.pending.operator = Some(Operator::Change);
+                self.dispatch_motion(doc, MotionSpec::LineEnd, effects);
+            }
+            'Y' => {
+                self.apply_linewise_operator(doc, Operator::Yank, effects);
+            }
+            'x' => {
+                let count = self.pending.effective_count();
+                let reg = self.pending.register;
+                self.begin_repeat_recording(&[key]);
+                self.delete_chars_at_cursors(doc, count, false, reg);
+                self.finish_repeat_recording();
+                self.pending.clear();
+            }
+            'X' => {
+                let count = self.pending.effective_count();
+                let reg = self.pending.register;
+                self.begin_repeat_recording(&[key]);
+                self.delete_chars_at_cursors(doc, count, true, reg);
+                self.finish_repeat_recording();
+                self.pending.clear();
+            }
+            's' => {
+                let count = self.pending.effective_count();
+                let reg = self.pending.register;
+                self.begin_repeat_recording(&[key]);
+                doc.begin_undo_group();
+                self.delete_chars_at_cursors(doc, count, false, reg);
+                self.mode = Mode::Insert;
+                self.pending.clear();
+            }
+            'S' => {
+                self.begin_repeat_recording(&[key]);
+                self.apply_linewise_operator(doc, Operator::Change, effects);
+            }
+            'r' => {
+                self.pending.prefix = Some(PrefixKey::ReplaceChar);
+            }
+            'R' => {
+                self.pending.clear();
+                doc.begin_undo_group();
+                self.mode = Mode::Replace;
+            }
+            '~' => {
+                let count = self.pending.effective_count();
+                self.begin_repeat_recording(&[key]);
+                self.toggle_case_at_cursors(doc, count);
+                self.finish_repeat_recording();
+                self.pending.clear();
+            }
+            'J' => {
+                self.begin_repeat_recording(&[key]);
+                self.join_lines(doc);
+                self.finish_repeat_recording();
+                self.pending.clear();
+            }
+
+            // Insert entry
+            'i' => {
+                self.pending.clear();
+                self.begin_repeat_recording(&[key]);
+                doc.begin_undo_group();
+                self.mode = Mode::Insert;
+            }
+            'I' => {
+                self.pending.clear();
+                self.begin_repeat_recording(&[key]);
+                let slice = doc.text.slice(..);
+                doc.selection = doc.selection.clone().transform(|r| {
+                    Range::point(movement::move_first_non_whitespace(slice, r.cursor(slice)))
+                });
+                doc.begin_undo_group();
+                self.mode = Mode::Insert;
+            }
+            'a' => {
+                self.pending.clear();
+                self.begin_repeat_recording(&[key]);
+                let slice = doc.text.slice(..);
+                doc.selection = doc.selection.clone().transform(|r| {
+                    let pos = r.cursor(slice);
+                    let line = slice.char_to_line(pos.min(slice.len_chars().saturating_sub(1)));
+                    let line_end = movement::line_end_exclusive(slice, line);
+                    Range::point((pos + 1).min(line_end))
+                });
+                doc.begin_undo_group();
+                self.mode = Mode::Insert;
+            }
+            'A' => {
+                self.pending.clear();
+                self.begin_repeat_recording(&[key]);
+                let slice = doc.text.slice(..);
+                doc.selection = doc.selection.clone().transform(|r| {
+                    let pos = r.cursor(slice);
+                    let line = slice.char_to_line(pos.min(slice.len_chars().saturating_sub(1)));
+                    Range::point(movement::line_end_exclusive(slice, line))
+                });
+                doc.begin_undo_group();
+                self.mode = Mode::Insert;
+            }
+            'o' => {
+                self.pending.clear();
+                self.begin_repeat_recording(&[key]);
+                self.open_line(doc, true);
+                self.mode = Mode::Insert;
+            }
+            'O' => {
+                self.pending.clear();
+                self.begin_repeat_recording(&[key]);
+                self.open_line(doc, false);
+                self.mode = Mode::Insert;
+            }
+
+            // Paste
+            'p' => {
+                let reg = self.pending.register;
+                self.begin_repeat_recording(&[key]);
+                self.paste(doc, reg, true);
+                self.finish_repeat_recording();
+                self.pending.clear();
+            }
+            'P' => {
+                let reg = self.pending.register;
+                self.begin_repeat_recording(&[key]);
+                self.paste(doc, reg, false);
+                self.finish_repeat_recording();
+                self.pending.clear();
+            }
+
+            // Visual modes
+            'v' => {
+                self.pending.clear();
+                self.mode = Mode::Visual;
+                let slice = doc.text.slice(..);
+                doc.selection = doc.selection.clone().transform(|r| {
+                    let p = r.cursor(slice);
+                    Range::new(p, (p + 1).min(slice.len_chars()))
+                });
+            }
+            'V' => {
+                self.pending.clear();
+                self.mode = Mode::VisualLine;
+                self.expand_selection_to_lines(doc);
+            }
+
+            // Undo & Dot Repeat
+            'u' => {
+                self.pending.clear();
+                if doc.undo() {
+                    effects.push(EditorEffect::StatusMessage("Undo".into()));
+                } else {
+                    effects.push(EditorEffect::StatusMessage("Already at oldest change".into()));
+                }
+            }
+            '.' => {
+                self.pending.clear();
+                if !self.last_repeat.is_empty() && !self.replaying_repeat {
+                    let seq = self.last_repeat.clone();
+                    self.replaying_repeat = true;
+                    for k in seq {
+                        let sub = self.handle_key(doc, k);
+                        effects.extend(sub);
+                    }
+                    self.replaying_repeat = false;
+                }
+            }
+
+            // Command / Search prompts
+            ':' => {
+                self.pending.clear();
+                self.prompt_buffer.clear();
+                self.mode = Mode::Command;
+            }
+            '/' => {
+                self.pending.clear();
+                self.prompt_buffer.clear();
+                self.mode = Mode::Search { forward: true };
+            }
+            '?' => {
+                self.pending.clear();
+                self.prompt_buffer.clear();
+                self.mode = Mode::Search { forward: false };
+            }
+            'n' => {
+                self.pending.clear();
+                self.jump_search_match(doc, self.last_search_forward, effects);
+            }
+            'N' => {
+                self.pending.clear();
+                self.jump_search_match(doc, !self.last_search_forward, effects);
+            }
+            '*' | '#' => {
+                self.pending.clear();
+                let pos = doc.selection.primary().cursor(doc.text.slice(..));
+                if let Some((a, b)) =
+                    textobject::word_object(doc.text.slice(..), pos, TextObjectType::Inside, false)
+                {
+                    let word = doc.text.slice(a..b).to_string();
+                    self.last_search = format!(r"\b{}\b", regex::escape(&word));
+                    self.last_search_forward = c == '*';
+                    self.search_highlight_active = true;
+                    self.jump_search_match(doc, c == '*', effects);
+                }
+            }
+            'K' => {
+                self.pending.clear();
+                effects.push(EditorEffect::LspHover);
+            }
+            _ => {
+                self.pending.clear();
+            }
+        }
+    }
+
+    fn handle_prefix(
+        &mut self,
+        doc: &mut Document,
+        prefix: PrefixKey,
+        key: KeyEvent,
+        effects: &mut Vec<EditorEffect>,
+    ) {
+        self.pending.prefix = None;
+        let KeyCode::Char(c) = key.code else {
+            self.pending.clear();
+            return;
+        };
+
+        match prefix {
+            PrefixKey::Space => {
+                self.pending.clear();
+                match c {
+                    'f' => effects.push(EditorEffect::OpenFilePicker),
+                    'b' => effects.push(EditorEffect::OpenBufferPicker),
+                    '/' => effects.push(EditorEffect::OpenGrepPicker),
+                    'd' => effects.push(EditorEffect::OpenDiagnosticsPicker),
+                    's' => effects.push(EditorEffect::OpenSymbolPicker),
+                    'k' => effects.push(EditorEffect::LspHover),
+                    'r' => effects.push(EditorEffect::LspRename),
+                    'a' => effects.push(EditorEffect::LspCodeAction),
+                    '?' => effects.push(EditorEffect::OpenHelp),
+                    _ => {}
+                }
+            }
+            PrefixKey::G => match c {
+                'g' => self.dispatch_motion(doc, MotionSpec::DocStart, effects),
+                'e' => self.dispatch_motion(doc, MotionSpec::PrevWordEnd { long: false }, effects),
+                'E' => self.dispatch_motion(doc, MotionSpec::PrevWordEnd { long: true }, effects),
+                'd' => {
+                    self.pending.clear();
+                    effects.push(EditorEffect::LspGotoDefinition);
+                }
+                'r' => {
+                    self.pending.clear();
+                    effects.push(EditorEffect::LspReferences);
+                }
+                'v' => {
+                    self.pending.clear();
+                    if let Some((m, sel)) = self.last_visual.clone() {
+                        self.mode = m;
+                        doc.selection = sel.clamp(doc.text.len_chars());
+                    }
+                }
+                'u' => {
+                    if self.mode.is_visual() {
+                        self.apply_operator_visual(doc, Operator::Lowercase, effects);
+                    } else {
+                        self.pending.operator = Some(Operator::Lowercase);
+                    }
+                }
+                'U' => {
+                    if self.mode.is_visual() {
+                        self.apply_operator_visual(doc, Operator::Uppercase, effects);
+                    } else {
+                        self.pending.operator = Some(Operator::Uppercase);
+                    }
+                }
+                '~' => {
+                    if self.mode.is_visual() {
+                        self.apply_operator_visual(doc, Operator::ToggleCase, effects);
+                    } else {
+                        self.pending.operator = Some(Operator::ToggleCase);
+                    }
+                }
+                _ => self.pending.clear(),
+            },
+            PrefixKey::LeftBracket => match c {
+                'f' => self.dispatch_motion(
+                    doc,
+                    MotionSpec::AstJump {
+                        kind: AstObjectKind::Function,
+                        forward: false,
+                    },
+                    effects,
+                ),
+                'c' => self.dispatch_motion(
+                    doc,
+                    MotionSpec::AstJump {
+                        kind: AstObjectKind::Class,
+                        forward: false,
+                    },
+                    effects,
+                ),
+                'd' => {
+                    self.pending.clear();
+                    effects.push(EditorEffect::PrevDiagnostic);
+                }
+                _ => self.pending.clear(),
+            },
+            PrefixKey::RightBracket => match c {
+                'f' => self.dispatch_motion(
+                    doc,
+                    MotionSpec::AstJump {
+                        kind: AstObjectKind::Function,
+                        forward: true,
+                    },
+                    effects,
+                ),
+                'c' => self.dispatch_motion(
+                    doc,
+                    MotionSpec::AstJump {
+                        kind: AstObjectKind::Class,
+                        forward: true,
+                    },
+                    effects,
+                ),
+                'd' => {
+                    self.pending.clear();
+                    effects.push(EditorEffect::NextDiagnostic);
+                }
+                _ => self.pending.clear(),
+            },
+            PrefixKey::Z => {
+                self.pending.clear();
+                match c {
+                    'z' => effects.push(EditorEffect::CenterView),
+                    't' => effects.push(EditorEffect::TopView),
+                    'b' => effects.push(EditorEffect::BottomView),
+                    _ => {}
+                }
+            }
+            PrefixKey::CtrlW => {
+                self.pending.clear();
+                match c {
+                    'v' => effects.push(EditorEffect::SplitVertical),
+                    's' => effects.push(EditorEffect::SplitHorizontal),
+                    'h' => effects.push(EditorEffect::WindowFocus(WindowDir::Left)),
+                    'j' => effects.push(EditorEffect::WindowFocus(WindowDir::Down)),
+                    'k' => effects.push(EditorEffect::WindowFocus(WindowDir::Up)),
+                    'l' => effects.push(EditorEffect::WindowFocus(WindowDir::Right)),
+                    'q' | 'c' => effects.push(EditorEffect::WindowClose),
+                    'w' => effects.push(EditorEffect::WindowNext),
+                    _ => {}
+                }
+            }
+            PrefixKey::Find { dir, till } => {
+                self.last_find = Some(LastFind { ch: c, dir, till });
+                self.dispatch_motion(doc, MotionSpec::FindChar { ch: c, dir, till }, effects);
+            }
+            PrefixKey::ReplaceChar => {
+                let count = self.pending.effective_count();
+                self.begin_repeat_recording(&[KeyEvent::char('r'), key]);
+                let len = doc.text.len_chars();
+                let tx = Transaction::change_by_selection(&doc.text, &doc.selection, |r| {
+                    let pos = r.cursor(doc.text.slice(..));
+                    let line = doc.text.char_to_line(pos.min(len.saturating_sub(1)));
+                    let line_end = movement::line_end_exclusive(doc.text.slice(..), line);
+                    let end = (pos + count).min(line_end);
+                    let n = end.saturating_sub(pos);
+                    if n > 0 {
+                        let rep: String = std::iter::repeat(c).take(n).collect();
+                        (pos, end, Some(rep))
+                    } else {
+                        (pos, pos, None)
+                    }
+                });
+                let new_sel = doc.selection.clone();
+                doc.commit(tx.with_selection(new_sel));
+                self.finish_repeat_recording();
+                self.pending.clear();
+            }
+            PrefixKey::SetMark => {
+                let pos = doc.selection.primary().cursor(doc.text.slice(..));
+                doc.marks.insert(c, pos);
+                effects.push(EditorEffect::StatusMessage(format!("Mark '{c}' set")));
+                self.pending.clear();
+            }
+            PrefixKey::JumpMark { line_start } => {
+                self.dispatch_motion(
+                    doc,
+                    MotionSpec::Mark {
+                        name: c,
+                        line_start,
+                    },
+                    effects,
+                );
+            }
+            PrefixKey::TextObject(obj_type) => {
+                let target = match c {
+                    'w' => Some(TextObjectTarget::Word { long: false }),
+                    'W' => Some(TextObjectTarget::Word { long: true }),
+                    'p' => Some(TextObjectTarget::Paragraph),
+                    '(' | ')' | 'b' => Some(TextObjectTarget::Pair('(', ')')),
+                    '{' | '}' | 'B' => Some(TextObjectTarget::Pair('{', '}')),
+                    '[' | ']' => Some(TextObjectTarget::Pair('[', ']')),
+                    '<' | '>' => Some(TextObjectTarget::Pair('<', '>')),
+                    '"' => Some(TextObjectTarget::Quote('"')),
+                    '\'' => Some(TextObjectTarget::Quote('\'')),
+                    '`' => Some(TextObjectTarget::Quote('`')),
+                    'f' => Some(TextObjectTarget::Ast(AstObjectKind::Function)),
+                    'c' => Some(TextObjectTarget::Ast(AstObjectKind::Class)),
+                    'a' => Some(TextObjectTarget::Ast(AstObjectKind::Argument)),
+                    'm' => Some(TextObjectTarget::Ast(AstObjectKind::Comment)),
+                    _ => None,
+                };
+                if let Some(target) = target {
+                    self.apply_text_object(doc, obj_type, target, effects);
+                } else {
+                    self.pending.clear();
+                }
+            }
+        }
+    }
+
+    fn resolve_text_object_at(
+        doc: &Document,
+        pos: usize,
+        obj_type: TextObjectType,
+        target: &TextObjectTarget,
+    ) -> Option<(usize, usize)> {
+        let slice = doc.text.slice(..);
+        match target {
+            TextObjectTarget::Word { long } => textobject::word_object(slice, pos, obj_type, *long),
+            TextObjectTarget::Paragraph => textobject::paragraph_object(slice, pos, obj_type),
+            TextObjectTarget::Pair(open, close) => {
+                textobject::surround_pair_object(slice, pos, *open, *close, obj_type)
+            }
+            TextObjectTarget::Quote(q) => textobject::quote_object(slice, pos, *q, obj_type),
+            TextObjectTarget::Ast(kind) => doc
+                .syntax
+                .as_ref()
+                .and_then(|s| s.text_object(&doc.text, pos, *kind, obj_type)),
+        }
+    }
+
+    fn apply_text_object(
+        &mut self,
+        doc: &mut Document,
+        obj_type: TextObjectType,
+        target: TextObjectTarget,
+        effects: &mut Vec<EditorEffect>,
+    ) {
+        if let Some(op) = self.pending.operator {
+            let reg = self.pending.register;
+            let op_key = KeyEvent::char(op.symbol().chars().next().unwrap_or('d'));
+            let obj_char = if obj_type == TextObjectType::Inside { 'i' } else { 'a' };
+            let target_char = match &target {
+                TextObjectTarget::Word { long: false } => 'w',
+                TextObjectTarget::Word { long: true } => 'W',
+                TextObjectTarget::Paragraph => 'p',
+                TextObjectTarget::Pair('(', _) => '(',
+                TextObjectTarget::Pair('{', _) => '{',
+                TextObjectTarget::Pair('[', _) => '[',
+                TextObjectTarget::Pair('<', _) => '<',
+                TextObjectTarget::Quote(q) => *q,
+                TextObjectTarget::Ast(AstObjectKind::Function) => 'f',
+                TextObjectTarget::Ast(AstObjectKind::Class) => 'c',
+                TextObjectTarget::Ast(AstObjectKind::Argument) => 'a',
+                TextObjectTarget::Ast(AstObjectKind::Comment) => 'm',
+                _ => 'w',
+            };
+            if matches!(op, Operator::Delete | Operator::Change | Operator::Indent | Operator::Dedent | Operator::Lowercase | Operator::Uppercase | Operator::ToggleCase) {
+                self.begin_repeat_recording(&[op_key, KeyEvent::char(obj_char), KeyEvent::char(target_char)]);
+            }
+
+            let ranges: Vec<(usize, usize)> = doc
+                .selection
+                .iter()
+                .filter_map(|r| {
+                    let pos = r.cursor(doc.text.slice(..));
+                    Self::resolve_text_object_at(doc, pos, obj_type, &target)
+                })
+                .collect();
+            self.pending.clear();
+            if !ranges.is_empty() {
+                self.execute_operator_on_ranges(doc, op, &ranges, false, reg, effects);
+                if op != Operator::Change {
+                    self.finish_repeat_recording();
+                }
+            }
+        } else if self.mode.is_visual() {
+            // Select text object for every cursor in Visual mode!
+            let new_ranges: SmallVec<[Range; 1]> = doc
+                .selection
+                .iter()
+                .map(|&r| {
+                    let pos = r.cursor(doc.text.slice(..));
+                    if let Some((a, b)) = Self::resolve_text_object_at(doc, pos, obj_type, &target)
+                    {
+                        Range::new(a, b)
+                    } else {
+                        r
+                    }
+                })
+                .collect();
+            doc.selection = Selection::new(new_ranges, doc.selection.primary_index());
+            self.pending.clear();
+        } else {
+            self.pending.clear();
+        }
+    }
+
+    fn dispatch_motion(
+        &mut self,
+        doc: &mut Document,
+        motion: MotionSpec,
+        effects: &mut Vec<EditorEffect>,
+    ) {
+        let count = self.pending.effective_count();
+        let is_vertical = matches!(motion, MotionSpec::Down | MotionSpec::Up);
+        if !is_vertical {
+            self.goal_col = None;
+        }
+
+        if let Some(op) = self.pending.operator {
+            // Verb -> Motion composition! Compute (from, to) per cursor across all multi-cursors!
+            let reg = self.pending.register;
+            let (ranges, linewise) = self.compute_operator_motion_ranges(doc, &motion, count, op);
+            self.pending.clear();
+            if !ranges.is_empty() {
+                self.execute_operator_on_ranges(doc, op, &ranges, linewise, reg, effects);
+            }
+            return;
+        }
+
+        // Visual Block rectangle update when moving j/k/h/l
+        if self.mode == Mode::VisualBlock {
+            if let Some((orig_line, orig_col)) = self.visual_block_origin {
+                let slice = doc.text.slice(..);
+                let cur_pos = doc.selection.primary().cursor(slice);
+                let next_pos = self.apply_single_motion(doc, cur_pos, &motion, count);
+                let target_line =
+                    slice.char_to_line(next_pos.min(slice.len_chars().saturating_sub(1)));
+                let target_col = next_pos.saturating_sub(slice.line_to_char(target_line));
+
+                let min_l = orig_line.min(target_line);
+                let max_l = orig_line.max(target_line);
+                let min_c = orig_col.min(target_col);
+                let max_c = orig_col.max(target_col);
+
+                let mut ranges: SmallVec<[Range; 1]> = SmallVec::new();
+                let mut primary_idx = 0;
+                for l in min_l..=max_l {
+                    let ls = slice.line_to_char(l);
+                    let llen = movement::line_len_no_newline(slice, l);
+                    if llen == 0 {
+                        ranges.push(Range::point(ls));
+                    } else {
+                        let a = ls + min_c.min(llen.saturating_sub(1));
+                        let b = (ls + max_c + 1).min(ls + llen);
+                        ranges.push(Range::new(a, b.max(a)));
+                    }
+                    if l == target_line {
+                        primary_idx = ranges.len() - 1;
+                    }
+                }
+                doc.selection = Selection::new(ranges, primary_idx);
+                self.pending.clear();
+                return;
+            }
+        }
+
+        // Normal, Visual, or VisualLine movement across ALL cursors!
+        let extend = self.mode.is_visual();
+        let mut updated_goal = self.goal_col;
+        let new_ranges: SmallVec<[Range; 1]> = doc
+            .selection
+            .iter()
+            .enumerate()
+            .map(|(idx, &r)| {
+                let slice = doc.text.slice(..);
+                let cur = r.cursor(slice);
+                let new_pos = match motion {
+                    MotionSpec::Down => {
+                        let (p, g) = movement::move_vertically(
+                            slice,
+                            cur,
+                            Direction::Forward,
+                            count,
+                            self.goal_col,
+                            false,
+                        );
+                        if idx == doc.selection.primary_index() {
+                            updated_goal = Some(g);
+                        }
+                        p
+                    }
+                    MotionSpec::Up => {
+                        let (p, g) = movement::move_vertically(
+                            slice,
+                            cur,
+                            Direction::Backward,
+                            count,
+                            self.goal_col,
+                            false,
+                        );
+                        if idx == doc.selection.primary_index() {
+                            updated_goal = Some(g);
+                        }
+                        p
+                    }
+                    _ => self.apply_single_motion(doc, cur, &motion, count),
+                };
+
+                if extend {
+                    // Maintain inclusive Visual selection head semantics
+                    if new_pos >= r.anchor {
+                        Range::new(r.anchor, (new_pos + 1).min(slice.len_chars()))
+                    } else {
+                        Range::new(r.anchor, new_pos)
+                    }
+                } else {
+                    Range::point(movement::clamp_normal_pos(slice, new_pos))
+                }
+            })
+            .collect();
+
+        self.goal_col = updated_goal;
+        doc.selection = Selection::new(new_ranges, doc.selection.primary_index());
+        if self.mode == Mode::VisualLine {
+            self.expand_selection_to_lines(doc);
+        }
+        self.pending.clear();
+    }
+
+    fn apply_single_motion(
+        &self,
+        doc: &Document,
+        pos: usize,
+        motion: &MotionSpec,
+        count: usize,
+    ) -> usize {
+        let slice = doc.text.slice(..);
+        match motion {
+            MotionSpec::Left => {
+                movement::move_horizontally(slice, pos, Direction::Backward, count, false)
+            }
+            MotionSpec::Right => {
+                movement::move_horizontally(slice, pos, Direction::Forward, count, false)
+            }
+            MotionSpec::Down => {
+                movement::move_vertically(slice, pos, Direction::Forward, count, self.goal_col, false)
+                    .0
+            }
+            MotionSpec::Up => {
+                movement::move_vertically(slice, pos, Direction::Backward, count, self.goal_col, false)
+                    .0
+            }
+            MotionSpec::WordForward { long } => {
+                movement::move_next_word_start(slice, pos, *long, count)
+            }
+            MotionSpec::WordBackward { long } => {
+                movement::move_prev_word_start(slice, pos, *long, count)
+            }
+            MotionSpec::WordEnd { long } => movement::move_next_word_end(slice, pos, *long, count),
+            MotionSpec::PrevWordEnd { long } => {
+                movement::move_prev_word_end(slice, pos, *long, count)
+            }
+            MotionSpec::LineStart => movement::move_line_start(slice, pos),
+            MotionSpec::FirstNonWhitespace => movement::move_first_non_whitespace(slice, pos),
+            MotionSpec::LineEnd => movement::move_line_end(slice, pos, false),
+            MotionSpec::DocStart => movement::move_to_line(slice, if count > 1 { count } else { 1 }),
+            MotionSpec::DocEnd { explicit_line } => {
+                let target = explicit_line.unwrap_or_else(|| movement::effective_line_count(slice));
+                movement::move_to_line(slice, target)
+            }
+            MotionSpec::MatchingBracket => {
+                movement::find_matching_bracket(slice, pos).unwrap_or(pos)
+            }
+            MotionSpec::ParagraphForward => {
+                movement::move_paragraph(slice, pos, Direction::Forward, count)
+            }
+            MotionSpec::ParagraphBackward => {
+                movement::move_paragraph(slice, pos, Direction::Backward, count)
+            }
+            MotionSpec::FindChar { ch, dir, till } => {
+                movement::find_char_on_line(slice, pos, *ch, *dir, *till, count).unwrap_or(pos)
+            }
+            MotionSpec::AstJump { kind, forward } => doc
+                .syntax
+                .as_ref()
+                .and_then(|s| s.jump_ast_object(&doc.text, pos, *kind, *forward))
+                .unwrap_or(pos),
+            MotionSpec::Mark { name, line_start } => {
+                if let Some(&mpos) = doc.marks.get(name) {
+                    let mpos = mpos.min(slice.len_chars());
+                    if *line_start {
+                        movement::move_first_non_whitespace(slice, mpos)
+                    } else {
+                        mpos
+                    }
+                } else {
+                    pos
+                }
+            }
+        }
+    }
+
+    fn compute_operator_motion_ranges(
+        &self,
+        doc: &Document,
+        motion: &MotionSpec,
+        count: usize,
+        op: Operator,
+    ) -> (Vec<(usize, usize)>, bool) {
+        let slice = doc.text.slice(..);
+        let len = slice.len_chars();
+        let linewise = matches!(
+            motion,
+            MotionSpec::Down
+                | MotionSpec::Up
+                | MotionSpec::DocStart
+                | MotionSpec::DocEnd { .. }
+                | MotionSpec::ParagraphForward
+                | MotionSpec::ParagraphBackward
+                | MotionSpec::Mark { line_start: true, .. }
+        );
+        let inclusive = matches!(
+            motion,
+            MotionSpec::WordEnd { .. }
+                | MotionSpec::LineEnd
+                | MotionSpec::MatchingBracket
+                | MotionSpec::FindChar {
+                    dir: Direction::Forward,
+                    ..
+                }
+        );
+
+        let mut ranges = Vec::new();
+        for r in doc.selection.iter() {
+            let start = r.cursor(slice);
+            let end = match motion {
+                MotionSpec::WordForward { long } => {
+                    if op == Operator::Change {
+                        // Vim quirk: `cw` acts like `ce` (doesn't eat trailing space)!
+                        let e = movement::move_next_word_end(slice, start, *long, count);
+                        (e + 1).min(len)
+                    } else {
+                        movement::move_next_word_start_operator(slice, start, *long, count)
+                    }
+                }
+                MotionSpec::LineEnd => {
+                    let line = slice.char_to_line(start.min(len.saturating_sub(1)));
+                    movement::line_end_exclusive(slice, line)
+                }
+                MotionSpec::Right => {
+                    let line = slice.char_to_line(start.min(len.saturating_sub(1)));
+                    let line_end = movement::line_end_exclusive(slice, line);
+                    (start + count).min(line_end)
+                }
+                _ => self.apply_single_motion(doc, start, motion, count),
+            };
+
+            if linewise {
+                let l1 = slice.char_to_line(start.min(len.saturating_sub(1)));
+                let l2 = slice.char_to_line(end.min(len.saturating_sub(1)));
+                let (lo, hi) = (l1.min(l2), l1.max(l2));
+                let s = slice.line_to_char(lo);
+                let e = if hi + 1 < slice.len_lines() {
+                    slice.line_to_char(hi + 1)
+                } else {
+                    len
+                };
+                ranges.push((s, e));
+            } else {
+                let (lo, mut hi) = if start <= end {
+                    (start, end)
+                } else {
+                    (end, start)
+                };
+                if inclusive
+                    && !matches!(motion, MotionSpec::LineEnd)
+                    && hi < len
+                    && hi >= lo
+                {
+                    // For forward FindChar, if not found (`end == start`), don't delete anything
+                    if matches!(motion, MotionSpec::FindChar { .. }) && end == start {
+                        continue;
+                    }
+                    hi = (hi + 1).min(len);
+                }
+                if lo < hi {
+                    ranges.push((lo, hi));
+                }
+            }
+        }
+        (ranges, linewise)
+    }
+
+    fn apply_linewise_operator(
+        &mut self,
+        doc: &mut Document,
+        op: Operator,
+        effects: &mut Vec<EditorEffect>,
+    ) {
+        let count = self.pending.effective_count();
+        let reg = self.pending.register;
+        let slice = doc.text.slice(..);
+        let total = movement::effective_line_count(slice);
+        let len = slice.len_chars();
+
+        if matches!(op, Operator::Delete | Operator::Change | Operator::Indent | Operator::Dedent) {
+            let ch = op.symbol().chars().next().unwrap_or('d');
+            self.begin_repeat_recording(&[KeyEvent::char(ch), KeyEvent::char(ch)]);
+        }
+
+        let ranges: Vec<(usize, usize)> = doc
+            .selection
+            .iter()
+            .map(|r| {
+                let pos = r.cursor(slice);
+                let start_line = slice.char_to_line(pos.min(len.saturating_sub(1))).min(total.saturating_sub(1));
+                let end_line = (start_line + count.saturating_sub(1)).min(total.saturating_sub(1));
+                let s = slice.line_to_char(start_line);
+                let e = if op == Operator::Change {
+                    // `cc` preserves the trailing newline so we replace line contents cleanly
+                    movement::line_end_exclusive(slice, end_line)
+                } else if end_line + 1 < slice.len_lines() {
+                    slice.line_to_char(end_line + 1)
+                } else {
+                    len
+                };
+                (s, e)
+            })
+            .collect();
+
+        self.pending.clear();
+        self.execute_operator_on_ranges(doc, op, &ranges, true, reg, effects);
+        if op != Operator::Change {
+            self.finish_repeat_recording();
+        }
+    }
+
+    fn apply_operator_visual(
+        &mut self,
+        doc: &mut Document,
+        op: Operator,
+        effects: &mut Vec<EditorEffect>,
+    ) {
+        let reg = self.pending.register;
+        let linewise = self.mode == Mode::VisualLine;
+        self.last_visual = Some((self.mode, doc.selection.clone()));
+        let ranges: Vec<(usize, usize)> = doc
+            .selection
+            .iter()
+            .map(|r| (r.from(), r.to()))
+            .collect();
+        self.mode = Mode::Normal;
+        self.visual_block_origin = None;
+        self.pending.clear();
+        self.execute_operator_on_ranges(doc, op, &ranges, linewise, reg, effects);
+    }
+
+    fn execute_operator_on_ranges(
+        &mut self,
+        doc: &mut Document,
+        op: Operator,
+        ranges: &[(usize, usize)],
+        linewise: bool,
+        reg: Option<char>,
+        effects: &mut Vec<EditorEffect>,
+    ) {
+        let yanked: Vec<String> = ranges
+            .iter()
+            .map(|&(a, b)| doc.text.slice(a..b).to_string())
+            .collect();
+
+        match op {
+            Operator::Yank => {
+                self.registers
+                    .write(reg, RegisterContent::multi(yanked, linewise), true);
+                // Collapse selection to start of yanked ranges
+                let new_ranges: SmallVec<[Range; 1]> =
+                    ranges.iter().map(|&(a, _)| Range::point(a)).collect();
+                doc.selection = Selection::new(new_ranges, 0);
+                effects.push(EditorEffect::StatusMessage(format!(
+                    "Yanked {} range(s)",
+                    ranges.len()
+                )));
+            }
+            Operator::Delete => {
+                self.registers
+                    .write(reg, RegisterContent::multi(yanked, linewise), false);
+                let tx = Transaction::delete(&doc.text, ranges.iter().copied());
+                let mapped = doc.selection.map(&tx.changes);
+                doc.commit(tx.with_selection(mapped));
+                let slice = doc.text.slice(..);
+                doc.selection = doc.selection.clone().transform(|r| {
+                    Range::point(movement::clamp_normal_pos(slice, r.from()))
+                });
+            }
+            Operator::Change => {
+                self.registers
+                    .write(reg, RegisterContent::multi(yanked, linewise), false);
+                doc.begin_undo_group();
+                let tx = Transaction::delete(&doc.text, ranges.iter().copied());
+                let new_ranges: SmallVec<[Range; 1]> = ranges
+                    .iter()
+                    .map(|&(a, _)| Range::point(tx.changes.map_pos(a, velix_core::Assoc::Before)))
+                    .collect();
+                doc.commit(tx.with_selection(Selection::new(new_ranges, 0)));
+                self.mode = Mode::Insert;
+            }
+            Operator::Indent | Operator::Dedent => {
+                let indent_str = " ".repeat(self.tabstop);
+                let slice = doc.text.slice(..);
+                let len = slice.len_chars();
+                let mut touched_lines = Vec::new();
+                for &(a, b) in ranges {
+                    let l1 = slice.char_to_line(a.min(len.saturating_sub(1)));
+                    let end_idx = b.saturating_sub(1).max(a).min(len.saturating_sub(1));
+                    let l2 = slice.char_to_line(end_idx);
+                    for l in l1..=l2 {
+                        touched_lines.push(l);
+                    }
+                }
+                touched_lines.sort_unstable();
+                touched_lines.dedup();
+
+                let mut edits = Vec::new();
+                for l in touched_lines {
+                    let ls = slice.line_to_char(l);
+                    let llen = movement::line_len_no_newline(slice, l);
+                    if op == Operator::Indent {
+                        if llen > 0 {
+                            edits.push((ls, ls, Some(indent_str.clone())));
+                        }
+                    } else {
+                        let mut remove = 0;
+                        while remove < self.tabstop && remove < llen {
+                            if slice.char(ls + remove) == ' ' {
+                                remove += 1;
+                            } else if slice.char(ls + remove) == '\t' && remove == 0 {
+                                remove = 1;
+                                break;
+                            } else {
+                                break;
+                            }
+                        }
+                        if remove > 0 {
+                            edits.push((ls, ls + remove, None));
+                        }
+                    }
+                }
+                if !edits.is_empty() {
+                    let tx = Transaction::change(&doc.text, edits);
+                    doc.commit(tx);
+                }
+            }
+            Operator::Lowercase | Operator::Uppercase | Operator::ToggleCase => {
+                let edits: Vec<_> = ranges
+                    .iter()
+                    .map(|&(a, b)| {
+                        let orig = doc.text.slice(a..b).to_string();
+                        let transformed = match op {
+                            Operator::Lowercase => orig.to_lowercase(),
+                            Operator::Uppercase => orig.to_uppercase(),
+                            Operator::ToggleCase => orig
+                                .chars()
+                                .map(|ch| {
+                                    if ch.is_lowercase() {
+                                        ch.to_uppercase().to_string()
+                                    } else {
+                                        ch.to_lowercase().to_string()
+                                    }
+                                })
+                                .collect(),
+                            _ => orig,
+                        };
+                        (a, b, Some(transformed))
+                    })
+                    .collect();
+                let tx = Transaction::change(&doc.text, edits);
+                doc.commit(tx);
+            }
+        }
+    }
+
+    fn delete_chars_at_cursors(
+        &mut self,
+        doc: &mut Document,
+        count: usize,
+        backward: bool,
+        reg: Option<char>,
+    ) {
+        let slice = doc.text.slice(..);
+        let len = slice.len_chars();
+        let mut ranges = Vec::new();
+        for r in doc.selection.iter() {
+            let pos = r.cursor(slice);
+            if len == 0 {
+                continue;
+            }
+            let line = slice.char_to_line(pos.min(len.saturating_sub(1)));
+            let line_start = slice.line_to_char(line);
+            let line_end = movement::line_end_exclusive(slice, line);
+            if backward {
+                let s = pos.saturating_sub(count).max(line_start);
+                if s < pos {
+                    ranges.push((s, pos));
+                }
+            } else {
+                let e = (pos + count).min(line_end);
+                if pos < e {
+                    ranges.push((pos, e));
+                }
+            }
+        }
+        if ranges.is_empty() {
+            return;
+        }
+        let yanked: Vec<String> = ranges
+            .iter()
+            .map(|&(a, b)| doc.text.slice(a..b).to_string())
+            .collect();
+        self.registers
+            .write(reg, RegisterContent::multi(yanked, false), false);
+        let tx = Transaction::delete(&doc.text, ranges);
+        let mapped = doc.selection.map(&tx.changes);
+        doc.commit(tx.with_selection(mapped));
+        let slice = doc.text.slice(..);
+        doc.selection = doc.selection.clone().transform(|r| {
+            Range::point(movement::clamp_normal_pos(slice, r.from()))
+        });
+    }
+
+    fn toggle_case_at_cursors(&mut self, doc: &mut Document, count: usize) {
+        let len = doc.text.len_chars();
+        if len == 0 {
+            return;
+        }
+        let edits: Vec<_> = doc
+            .selection
+            .iter()
+            .filter_map(|r| {
+                let pos = r.cursor(doc.text.slice(..));
+                let line = doc.text.char_to_line(pos.min(len.saturating_sub(1)));
+                let line_end = movement::line_end_exclusive(doc.text.slice(..), line);
+                let end = (pos + count).min(line_end);
+                if pos >= end {
+                    return None;
+                }
+                let toggled: String = doc
+                    .text
+                    .slice(pos..end)
+                    .chars()
+                    .map(|ch| {
+                        if ch.is_lowercase() {
+                            ch.to_uppercase().to_string()
+                        } else {
+                            ch.to_lowercase().to_string()
+                        }
+                    })
+                    .collect();
+                Some((pos, end, Some(toggled)))
+            })
+            .collect();
+        if !edits.is_empty() {
+            let tx = Transaction::change(&doc.text, edits);
+            let next_sel = doc.selection.clone().transform(|r| {
+                Range::point(movement::move_horizontally(
+                    doc.text.slice(..),
+                    r.cursor(doc.text.slice(..)),
+                    Direction::Forward,
+                    count,
+                    false,
+                ))
+            });
+            doc.commit(tx.with_selection(next_sel));
+        }
+    }
+
+    fn join_lines(&mut self, doc: &mut Document) {
+        let slice = doc.text.slice(..);
+        let total = movement::effective_line_count(slice);
+        let mut edits = Vec::new();
+        for r in doc.selection.iter() {
+            let pos = r.cursor(slice);
+            let line = slice.char_to_line(pos.min(slice.len_chars().saturating_sub(1)));
+            if line + 1 >= total {
+                continue;
+            }
+            let eol = movement::line_end_exclusive(slice, line);
+            let next_start = slice.line_to_char(line + 1);
+            let mut next_non_ws = next_start;
+            let next_end = movement::line_end_exclusive(slice, line + 1);
+            while next_non_ws < next_end && slice.char(next_non_ws).is_whitespace() {
+                next_non_ws += 1;
+            }
+            edits.push((eol, next_non_ws, Some(" ".to_string())));
+        }
+        if !edits.is_empty() {
+            let tx = Transaction::change(&doc.text, edits);
+            doc.commit(tx);
+        }
+    }
+
+    fn open_line(&mut self, doc: &mut Document, below: bool) {
+        doc.begin_undo_group();
+        let slice = doc.text.slice(..);
+        let len = slice.len_chars();
+        let mut edits = Vec::new();
+        let mut cursor_targets = Vec::new();
+
+        for r in doc.selection.iter() {
+            let pos = r.cursor(slice);
+            let line = if len == 0 {
+                0
+            } else {
+                slice.char_to_line(pos.min(len.saturating_sub(1)))
+            };
+            let line_start = slice.line_to_char(line);
+            let line_len = movement::line_len_no_newline(slice, line);
+            let mut indent = String::new();
+            for i in 0..line_len {
+                let c = slice.char(line_start + i);
+                if c == ' ' || c == '\t' {
+                    indent.push(c);
+                } else {
+                    break;
+                }
+            }
+            if below {
+                let eol = line_start + line_len;
+                let ins = format!("\n{indent}");
+                cursor_targets.push((eol, ins.chars().count()));
+                edits.push((eol, eol, Some(ins)));
+            } else {
+                let ins = format!("{indent}\n");
+                let ind_len = indent.chars().count();
+                cursor_targets.push((line_start, ind_len));
+                edits.push((line_start, line_start, Some(ins)));
+            }
+        }
+
+        let tx = Transaction::change(&doc.text, edits);
+        let mut new_ranges: SmallVec<[Range; 1]> = SmallVec::new();
+        for (orig_anchor, offset) in cursor_targets {
+            let mapped = tx.changes.map_pos(orig_anchor, velix_core::Assoc::Before);
+            new_ranges.push(Range::point(mapped + offset));
+        }
+        doc.commit(tx.with_selection(Selection::new(new_ranges, 0)));
+    }
+
+    fn paste(&mut self, doc: &mut Document, reg: Option<char>, after: bool) {
+        let Some(content) = self.registers.read(reg).cloned() else {
+            return;
+        };
+        let slice = doc.text.slice(..);
+        let len = slice.len_chars();
+
+        let mut edits = Vec::new();
+        for (idx, r) in doc.selection.iter().enumerate() {
+            let text = content.value_for_cursor(idx);
+            let pos = r.cursor(slice);
+            if content.linewise {
+                let line = if len == 0 {
+                    0
+                } else {
+                    slice.char_to_line(pos.min(len.saturating_sub(1)))
+                };
+                if after {
+                    let insert_at = if line + 1 < slice.len_lines() {
+                        slice.line_to_char(line + 1)
+                    } else {
+                        len
+                    };
+                    let mut payload = text.to_string();
+                    if insert_at == len && len > 0 && slice.char(len - 1) != '\n' {
+                        payload.insert(0, '\n');
+                    }
+                    if !payload.ends_with('\n') {
+                        payload.push('\n');
+                    }
+                    edits.push((insert_at, insert_at, Some(payload)));
+                } else {
+                    let insert_at = slice.line_to_char(line);
+                    let mut payload = text.to_string();
+                    if !payload.ends_with('\n') {
+                        payload.push('\n');
+                    }
+                    edits.push((insert_at, insert_at, Some(payload)));
+                }
+            } else {
+                let insert_at = if after && len > 0 {
+                    let line = slice.char_to_line(pos.min(len.saturating_sub(1)));
+                    let line_end = movement::line_end_exclusive(slice, line);
+                    (pos + 1).min(line_end)
+                } else {
+                    pos
+                };
+                edits.push((insert_at, insert_at, Some(text.to_string())));
+            }
+        }
+
+        let tx = Transaction::change(&doc.text, edits);
+        let mapped = doc.selection.map(&tx.changes);
+        doc.commit(tx.with_selection(mapped));
+    }
+
+    fn paste_over_visual(&mut self, doc: &mut Document, _effects: &mut Vec<EditorEffect>) {
+        let reg = self.pending.register;
+        let Some(content) = self.registers.read(reg).cloned() else {
+            return;
+        };
+        let edits: Vec<_> = doc
+            .selection
+            .iter()
+            .enumerate()
+            .map(|(idx, r)| {
+                (
+                    r.from(),
+                    r.to(),
+                    Some(content.value_for_cursor(idx).to_string()),
+                )
+            })
+            .collect();
+        let tx = Transaction::change(&doc.text, edits);
+        doc.commit(tx);
+        self.mode = Mode::Normal;
+        self.visual_block_origin = None;
+        self.pending.clear();
+    }
+
+    fn expand_selection_to_lines(&self, doc: &mut Document) {
+        let slice = doc.text.slice(..);
+        let len = slice.len_chars();
+        if len == 0 {
+            return;
+        }
+        doc.selection = doc.selection.clone().transform(|r| {
+            let l1 = slice.char_to_line(r.from().min(len.saturating_sub(1)));
+            let l2 = slice.char_to_line(r.to().saturating_sub(1).max(r.from()).min(len.saturating_sub(1)));
+            let s = slice.line_to_char(l1);
+            let e = if l2 + 1 < slice.len_lines() {
+                slice.line_to_char(l2 + 1)
+            } else {
+                len
+            };
+            Range::new(s, e)
+        });
+    }
+
+    fn add_cursor_vertical(&self, doc: &mut Document, dir: Direction) {
+        let slice = doc.text.slice(..);
+        let primary = doc.selection.primary();
+        let pos = primary.cursor(slice);
+        let (new_pos, _) = movement::move_vertically(slice, pos, dir, 1, None, false);
+        if new_pos != pos {
+            let new_range = if primary.is_empty() {
+                Range::point(new_pos)
+            } else {
+                Range::new(new_pos, (new_pos + primary.len()).min(slice.len_chars()))
+            };
+            doc.selection = doc.selection.clone().push(new_range);
+        }
+    }
+}
+
+/// Helper for tests & scripting: feed a Vim key sequence like `"ci\"hello<Esc>"` or `"3dw"`.
+pub fn parse_key_sequence(seq: &str) -> Vec<KeyEvent> {
+    let mut out = Vec::new();
+    let chars: Vec<char> = seq.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '<' {
+            if let Some(end) = chars[i + 1..].iter().position(|&c| c == '>') {
+                let tag: String = chars[i + 1..i + 1 + end].iter().collect();
+                let ev = match tag.as_str() {
+                    "Esc" => Some(KeyEvent::special(KeyCode::Esc)),
+                    "CR" | "Enter" => Some(KeyEvent::special(KeyCode::Enter)),
+                    "BS" | "Backspace" => Some(KeyEvent::special(KeyCode::Backspace)),
+                    "Tab" => Some(KeyEvent::special(KeyCode::Tab)),
+                    "Space" => Some(KeyEvent::char(' ')),
+                    t if t.starts_with("C-") && t.len() == 3 => {
+                        Some(KeyEvent::ctrl(t.chars().nth(2).unwrap()))
+                    }
+                    t if t.starts_with("A-") && t.len() == 3 => {
+                        Some(KeyEvent::alt(t.chars().nth(2).unwrap()))
+                    }
+                    _ => None,
+                };
+                if let Some(ev) = ev {
+                    out.push(ev);
+                    i += end + 2;
+                    continue;
+                }
+            }
+        }
+        out.push(KeyEvent::char(chars[i]));
+        i += 1;
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use velix_core::LanguageId;
+
+    fn run(vim: &mut VimEngine, doc: &mut Document, keys: &str) -> Vec<EditorEffect> {
+        let mut effects = Vec::new();
+        for k in parse_key_sequence(keys) {
+            effects.extend(vim.handle_key(doc, k));
+        }
+        effects
+    }
+
+    #[test]
+    fn vim_verb_motion_and_grouped_undo() {
+        let mut doc = Document::from_str(0, "let msg = \"old text\";\n", LanguageId::Rust);
+        let mut vim = VimEngine::new();
+
+        // Jump inside quotes with `f"`, then `ci"new value<Esc>`
+        run(&mut vim, &mut doc, "f\"lci\"new value<Esc>");
+        assert_eq!(doc.text.to_string(), "let msg = \"new value\";\n");
+        assert_eq!(vim.mode, Mode::Normal);
+
+        // Single `u` undoes the ENTIRE `ci"new value<Esc>` session!
+        run(&mut vim, &mut doc, "u");
+        assert_eq!(doc.text.to_string(), "let msg = \"old text\";\n");
+
+        // `<C-r>` redoes it atomically!
+        run(&mut vim, &mut doc, "<C-r>");
+        assert_eq!(doc.text.to_string(), "let msg = \"new value\";\n");
+    }
+
+    #[test]
+    fn helix_multicursor_with_vim_operators() {
+        let mut doc = Document::from_str(0, "foo(1)\nfoo(2)\nfoo(3)\n", LanguageId::Rust);
+        let mut vim = VimEngine::new();
+
+        // Use `<C-n>` 3 times to select all 3 `foo` occurrences as native Helix cursors,
+        // then Vim `c` to change ALL 3 simultaneously to `bar`!
+        run(&mut vim, &mut doc, "<C-n><C-n><C-n>cbar<Esc>");
+        assert_eq!(doc.text.to_string(), "bar(1)\nbar(2)\nbar(3)\n");
+        assert_eq!(doc.selection.len(), 3);
+
+        // Collapse cursors with `<A-,>`
+        run(&mut vim, &mut doc, "<A-,>");
+        assert_eq!(doc.selection.len(), 1);
+    }
+
+    #[test]
+    fn helix_visual_regex_select_then_vim_change() {
+        let mut doc = Document::from_str(0, "a = 10, b = 20, c = 30\n", LanguageId::PlainText);
+        let mut vim = VimEngine::new();
+
+        // Select line (`V`), press Helix `s` + `\d+<CR>`, then Vim `c99<Esc>`!
+        run(&mut vim, &mut doc, "Vs\\d+<CR>c99<Esc>");
+        assert_eq!(doc.text.to_string(), "a = 99, b = 99, c = 99\n");
+    }
+
+    #[test]
+    fn treesitter_ast_text_object_delete_function() {
+        let code = "fn first() {\n    let x = 1;\n}\n\nfn second() {\n    let y = 2;\n}\n";
+        let mut doc = Document::from_str(0, code, LanguageId::Rust);
+        let mut vim = VimEngine::new();
+
+        // Move inside first function body and `daf` (delete around function)!
+        run(&mut vim, &mut doc, "jdaf");
+        assert!(!doc.text.to_string().contains("first"));
+        assert!(doc.text.to_string().contains("second"));
+    }
+
+    #[test]
+    fn dot_repeat_and_ex_substitute() {
+        let mut doc = Document::from_str(0, "alpha\nbeta\ngamma\n", LanguageId::PlainText);
+        let mut vim = VimEngine::new();
+
+        // Delete first line with `dd`, then repeat with `.`
+        run(&mut vim, &mut doc, "dd.");
+        assert_eq!(doc.text.to_string(), "gamma\n");
+
+        // Undo both, then run `:%s/a/A/g`
+        run(&mut vim, &mut doc, "uu:%s/a/A/g<CR>");
+        assert_eq!(doc.text.to_string(), "AlphA\nbetA\ngAmmA\n");
+    }
+}

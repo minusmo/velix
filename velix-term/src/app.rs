@@ -1,0 +1,805 @@
+use std::path::{Path, PathBuf};
+
+use anyhow::Result;
+use crossterm::event::{KeyCode as CtKeyCode, KeyEvent as CtKeyEvent, KeyModifiers};
+use tokio::sync::mpsc;
+use velix_core::{movement, Document, DocumentId, Selection, Transaction};
+use velix_lsp::{CompletionCandidate, LspEvent, LspManager};
+use velix_vim::{EditorEffect, KeyCode, KeyEvent, Mode, VimEngine, WindowDir};
+
+use crate::picker::{PickerItem, PickerState, PickerTarget};
+use crate::theme::Theme;
+
+#[derive(Debug, Clone)]
+pub struct EditorOptions {
+    pub number: bool,
+    pub relativenumber: bool,
+    pub inline_diagnostics: bool,
+    pub scrolloff: usize,
+}
+
+impl Default for EditorOptions {
+    fn default() -> Self {
+        Self {
+            number: true,
+            relativenumber: true,
+            inline_diagnostics: true,
+            scrolloff: 5,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SplitAxis {
+    Vertical,
+    Horizontal,
+}
+
+#[derive(Debug, Clone)]
+pub struct Pane {
+    pub doc_id: DocumentId,
+    pub scroll_row: usize,
+    pub scroll_col: usize,
+    pub last_height: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct CompletionPopup {
+    pub items: Vec<CompletionCandidate>,
+    pub selected: usize,
+}
+
+pub struct App {
+    pub root_dir: PathBuf,
+    pub documents: Vec<Document>,
+    pub next_doc_id: DocumentId,
+    pub panes: Vec<Pane>,
+    pub active_pane: usize,
+    pub split_axis: SplitAxis,
+    pub vim: VimEngine,
+    pub lsp: LspManager,
+    pub theme: Theme,
+    pub options: EditorOptions,
+    pub picker: Option<PickerState>,
+    pub hover_popup: Option<String>,
+    pub completion_popup: Option<CompletionPopup>,
+    pub help_popup: bool,
+    pub status_message: String,
+    pub should_quit: bool,
+}
+
+impl App {
+    pub fn new(
+        root_dir: PathBuf,
+        files: &[PathBuf],
+        lsp_tx: mpsc::UnboundedSender<LspEvent>,
+    ) -> Result<Self> {
+        let mut app = Self {
+            root_dir: root_dir.clone(),
+            documents: Vec::new(),
+            next_doc_id: 1,
+            panes: Vec::new(),
+            active_pane: 0,
+            split_axis: SplitAxis::Vertical,
+            vim: VimEngine::new(),
+            lsp: LspManager::new(root_dir, lsp_tx),
+            theme: Theme::catppuccin_mocha(),
+            options: EditorOptions::default(),
+            picker: None,
+            hover_popup: None,
+            completion_popup: None,
+            help_popup: false,
+            status_message: "Velix — Vim modal editing on a Helix engine (<Space>? for help)".into(),
+            should_quit: false,
+        };
+
+        if files.is_empty() {
+            let id = app.alloc_doc_id();
+            app.documents.push(Document::empty(id));
+            app.panes.push(Pane {
+                doc_id: id,
+                scroll_row: 0,
+                scroll_col: 0,
+                last_height: 24,
+            });
+        } else {
+            for (i, path) in files.iter().enumerate() {
+                let doc_id = app.open_or_find_doc(path)?;
+                if i == 0 {
+                    app.panes.push(Pane {
+                        doc_id,
+                        scroll_row: 0,
+                        scroll_col: 0,
+                        last_height: 24,
+                    });
+                }
+            }
+        }
+        Ok(app)
+    }
+
+    fn alloc_doc_id(&mut self) -> DocumentId {
+        let id = self.next_doc_id;
+        self.next_doc_id += 1;
+        id
+    }
+
+    pub fn active_doc_id(&self) -> DocumentId {
+        self.panes[self.active_pane].doc_id
+    }
+
+    pub fn doc_by_id(&self, id: DocumentId) -> Option<&Document> {
+        self.documents.iter().find(|d| d.id == id)
+    }
+
+    pub fn doc_by_id_mut(&mut self, id: DocumentId) -> Option<&mut Document> {
+        self.documents.iter_mut().find(|d| d.id == id)
+    }
+
+    pub fn active_doc(&self) -> &Document {
+        let id = self.active_doc_id();
+        self.doc_by_id(id).expect("active document must exist")
+    }
+
+    pub fn active_doc_mut(&mut self) -> &mut Document {
+        let id = self.active_doc_id();
+        self.doc_by_id_mut(id).expect("active document must exist")
+    }
+
+    pub fn open_or_find_doc(&mut self, path: &Path) -> Result<DocumentId> {
+        let abs = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            self.root_dir.join(path)
+        };
+        if let Some(existing) = self
+            .documents
+            .iter()
+            .find(|d| d.path.as_deref() == Some(abs.as_path()))
+        {
+            return Ok(existing.id);
+        }
+        let id = self.alloc_doc_id();
+        let doc = Document::open(id, &abs)?;
+        let lang = doc.language;
+        let version = doc.version;
+        let text = doc.text.to_string();
+        self.documents.push(doc);
+
+        // Auto-start LSP server for this language if installed
+        if let Some(client) = self.lsp.ensure_client(lang) {
+            client.did_open(&abs, lang.lsp_language_id(), version, &text);
+        }
+        Ok(id)
+    }
+
+    pub fn open_in_active_pane(&mut self, path: &Path, line: Option<usize>, col: Option<usize>) {
+        match self.open_or_find_doc(path) {
+            Ok(doc_id) => {
+                self.panes[self.active_pane].doc_id = doc_id;
+                self.panes[self.active_pane].scroll_row = 0;
+                self.panes[self.active_pane].scroll_col = 0;
+                if let Some(target_line) = line {
+                    if let Some(doc) = self.doc_by_id_mut(doc_id) {
+                        let total = movement::effective_line_count(doc.text.slice(..));
+                        let l = target_line.min(total.saturating_sub(1));
+                        let ls = doc.text.line_to_char(l);
+                        let llen = movement::line_len_no_newline(doc.text.slice(..), l);
+                        let c = col.unwrap_or(0).min(llen.saturating_sub(1));
+                        doc.selection = Selection::point(ls + c);
+                    }
+                }
+                self.ensure_cursor_visible(self.active_pane);
+                self.status_message = format!("Opened {}", path.display());
+            }
+            Err(e) => {
+                self.status_message = format!("Failed to open {}: {e}", path.display());
+            }
+        }
+    }
+
+    pub fn handle_crossterm_key(&mut self, ct_key: CtKeyEvent) {
+        // 1. Help popup consumes any Esc / q / Enter
+        if self.help_popup {
+            match ct_key.code {
+                CtKeyCode::Esc | CtKeyCode::Char('q') | CtKeyCode::Enter => {
+                    self.help_popup = false;
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        // 2. Fuzzy picker modal
+        if self.picker.is_some() {
+            self.handle_picker_key(ct_key);
+            return;
+        }
+
+        // 3. LSP Completion menu
+        if self.completion_popup.is_some() {
+            if self.handle_completion_key(ct_key) {
+                return;
+            }
+        }
+
+        // 4. Dismiss hover popup on Esc or movement
+        if self.hover_popup.is_some() {
+            self.hover_popup = None;
+            if ct_key.code == CtKeyCode::Esc {
+                return;
+            }
+        }
+
+        let Some(key) = translate_key(ct_key) else {
+            return;
+        };
+
+        let doc_id = self.active_doc_id();
+        let prev_version = self.active_doc().version;
+        let effects = {
+            let doc = self
+                .documents
+                .iter_mut()
+                .find(|d| d.id == doc_id)
+                .expect("doc exists");
+            self.vim.handle_key(doc, key)
+        };
+
+        // Sync LSP didChange if document changed
+        let (new_version, lang, path_opt, full_text) = {
+            let doc = self.active_doc();
+            (
+                doc.version,
+                doc.language,
+                doc.path.clone(),
+                if doc.version != prev_version {
+                    Some(doc.text.to_string())
+                } else {
+                    None
+                },
+            )
+        };
+        if let (Some(path), Some(text)) = (path_opt, full_text) {
+            if let Some(client) = self.lsp.get(lang) {
+                client.did_change(&path, new_version, &text);
+            }
+        }
+
+        for eff in effects {
+            self.apply_effect(eff);
+        }
+
+        self.ensure_cursor_visible(self.active_pane);
+    }
+
+    fn handle_picker_key(&mut self, key: CtKeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            CtKeyCode::Esc => {
+                self.picker = None;
+            }
+            CtKeyCode::Down | CtKeyCode::Tab => {
+                if let Some(p) = self.picker.as_mut() {
+                    p.move_selection(1);
+                }
+            }
+            CtKeyCode::Up | CtKeyCode::BackTab => {
+                if let Some(p) = self.picker.as_mut() {
+                    p.move_selection(-1);
+                }
+            }
+            CtKeyCode::Char('n') | CtKeyCode::Char('j') if ctrl => {
+                if let Some(p) = self.picker.as_mut() {
+                    p.move_selection(1);
+                }
+            }
+            CtKeyCode::Char('p') | CtKeyCode::Char('k') if ctrl => {
+                if let Some(p) = self.picker.as_mut() {
+                    p.move_selection(-1);
+                }
+            }
+            CtKeyCode::Enter => {
+                let chosen = self
+                    .picker
+                    .as_ref()
+                    .and_then(|p| p.current_item().cloned());
+                self.picker = None;
+                if let Some(item) = chosen {
+                    self.activate_picker_item(item);
+                }
+            }
+            CtKeyCode::Backspace => {
+                if let Some(p) = self.picker.as_mut() {
+                    p.query.pop();
+                    p.update_query();
+                }
+            }
+            CtKeyCode::Char(c) if !ctrl => {
+                if let Some(p) = self.picker.as_mut() {
+                    p.query.push(c);
+                    p.update_query();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn activate_picker_item(&mut self, item: PickerItem) {
+        match item.target {
+            PickerTarget::File { path, line } => {
+                self.open_in_active_pane(&path, line, None);
+            }
+            PickerTarget::Buffer(doc_id) => {
+                if self.doc_by_id(doc_id).is_some() {
+                    self.panes[self.active_pane].doc_id = doc_id;
+                    self.ensure_cursor_visible(self.active_pane);
+                }
+            }
+            PickerTarget::CurrentLine(line) => {
+                let doc = self.active_doc_mut();
+                let pos = movement::move_to_line(doc.text.slice(..), line + 1);
+                doc.selection = Selection::point(pos);
+                self.ensure_cursor_visible(self.active_pane);
+            }
+        }
+    }
+
+    fn handle_completion_key(&mut self, key: CtKeyEvent) -> bool {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            CtKeyCode::Esc => {
+                self.completion_popup = None;
+                true
+            }
+            CtKeyCode::Down | CtKeyCode::Tab => {
+                if let Some(pop) = self.completion_popup.as_mut() {
+                    if !pop.items.is_empty() {
+                        pop.selected = (pop.selected + 1) % pop.items.len();
+                    }
+                }
+                true
+            }
+            CtKeyCode::Up | CtKeyCode::BackTab => {
+                if let Some(pop) = self.completion_popup.as_mut() {
+                    if !pop.items.is_empty() {
+                        pop.selected = (pop.selected + pop.items.len() - 1) % pop.items.len();
+                    }
+                }
+                true
+            }
+            CtKeyCode::Char('n') if ctrl => {
+                if let Some(pop) = self.completion_popup.as_mut() {
+                    if !pop.items.is_empty() {
+                        pop.selected = (pop.selected + 1) % pop.items.len();
+                    }
+                }
+                true
+            }
+            CtKeyCode::Char('p') if ctrl => {
+                if let Some(pop) = self.completion_popup.as_mut() {
+                    if !pop.items.is_empty() {
+                        pop.selected = (pop.selected + pop.items.len() - 1) % pop.items.len();
+                    }
+                }
+                true
+            }
+            CtKeyCode::Enter => {
+                let chosen = self
+                    .completion_popup
+                    .take()
+                    .and_then(|pop| pop.items.into_iter().nth(pop.selected));
+                if let Some(cand) = chosen {
+                    let doc = self.active_doc_mut();
+                    let tx = Transaction::insert(&doc.text, &doc.selection, &cand.insert_text);
+                    doc.commit(tx);
+                }
+                true
+            }
+            _ => {
+                self.completion_popup = None;
+                false
+            }
+        }
+    }
+
+    fn apply_effect(&mut self, effect: EditorEffect) {
+        match effect {
+            EditorEffect::StatusMessage(msg) => self.status_message = msg,
+            EditorEffect::OpenFilePicker => {
+                self.picker = Some(PickerState::files(self.root_dir.clone()));
+            }
+            EditorEffect::OpenBufferPicker => {
+                self.picker = Some(PickerState::buffers(
+                    self.root_dir.clone(),
+                    &self.documents,
+                ));
+            }
+            EditorEffect::OpenGrepPicker => {
+                self.picker = Some(PickerState::grep(self.root_dir.clone()));
+            }
+            EditorEffect::OpenSymbolPicker => {
+                let doc = self.active_doc();
+                self.picker = Some(PickerState::symbols(self.root_dir.clone(), doc));
+            }
+            EditorEffect::OpenDiagnosticsPicker => {
+                let doc = self.active_doc();
+                self.picker = Some(PickerState::diagnostics(self.root_dir.clone(), doc));
+            }
+            EditorEffect::OpenHelp => {
+                self.help_popup = true;
+            }
+            EditorEffect::LspHover => self.trigger_lsp_action(|client, path, line, col| {
+                client.request_hover(path, line, col);
+            }),
+            EditorEffect::LspGotoDefinition => {
+                self.trigger_lsp_action(|client, path, line, col| {
+                    client.request_definition(path, line, col);
+                })
+            }
+            EditorEffect::LspReferences => self.trigger_lsp_action(|client, path, line, col| {
+                client.request_references(path, line, col);
+            }),
+            EditorEffect::LspCompletion => self.trigger_lsp_action(|client, path, line, col| {
+                client.request_completion(path, line, col);
+            }),
+            EditorEffect::LspRename => {
+                self.status_message = "Tip: use <C-n> multi-cursor or :%s/old/new/g to rename!".into();
+            }
+            EditorEffect::LspCodeAction => {
+                self.status_message = "LSP code actions requested".into();
+            }
+            EditorEffect::LspInfo => {
+                let lang = self.active_doc().language;
+                self.status_message = self.lsp.detailed_info(lang);
+            }
+            EditorEffect::NextDiagnostic => self.jump_diagnostic(true),
+            EditorEffect::PrevDiagnostic => self.jump_diagnostic(false),
+            EditorEffect::Save { path, quit } => {
+                let path_override = path.map(|p| {
+                    let pb = PathBuf::from(p);
+                    if pb.is_absolute() {
+                        pb
+                    } else {
+                        self.root_dir.join(pb)
+                    }
+                });
+                let save_res = self.active_doc_mut().save(path_override);
+                match save_res {
+                    Ok(saved_path) => {
+                        let lang = self.active_doc().language;
+                        let text = self.active_doc().text.to_string();
+                        if let Some(client) = self.lsp.get(lang) {
+                            client.did_save(&saved_path, &text);
+                        }
+                        self.status_message = format!("Written {}", saved_path.display());
+                        if quit {
+                            self.should_quit = true;
+                        }
+                    }
+                    Err(e) => {
+                        self.status_message = format!("Save error: {e}");
+                    }
+                }
+            }
+            EditorEffect::Quit { force } => {
+                if !force && self.documents.iter().any(|d| d.is_modified()) {
+                    self.status_message =
+                        "Unsaved changes exist! Use :w to save or :q! to force quit.".into();
+                } else {
+                    self.should_quit = true;
+                }
+            }
+            EditorEffect::EditFile(p) => {
+                self.open_in_active_pane(Path::new(&p), None, None);
+            }
+            EditorEffect::BufferNext => self.cycle_buffer(1),
+            EditorEffect::BufferPrev => self.cycle_buffer(-1),
+            EditorEffect::BufferDelete { force } => {
+                if self.documents.len() <= 1 {
+                    self.status_message = "Cannot close the last buffer (use :q)".into();
+                    return;
+                }
+                let id = self.active_doc_id();
+                if !force && self.active_doc().is_modified() {
+                    self.status_message = "Buffer has unsaved changes (use :bd! to force)".into();
+                    return;
+                }
+                self.documents.retain(|d| d.id != id);
+                let fallback = self.documents[0].id;
+                for pane in &mut self.panes {
+                    if pane.doc_id == id {
+                        pane.doc_id = fallback;
+                    }
+                }
+            }
+            EditorEffect::SplitVertical => {
+                self.split_axis = SplitAxis::Vertical;
+                let clone = self.panes[self.active_pane].clone();
+                self.panes.push(clone);
+                self.active_pane = self.panes.len() - 1;
+            }
+            EditorEffect::SplitHorizontal => {
+                self.split_axis = SplitAxis::Horizontal;
+                let clone = self.panes[self.active_pane].clone();
+                self.panes.push(clone);
+                self.active_pane = self.panes.len() - 1;
+            }
+            EditorEffect::WindowFocus(dir) => {
+                if self.panes.len() > 1 {
+                    match dir {
+                        WindowDir::Left | WindowDir::Up => {
+                            self.active_pane = self.active_pane.saturating_sub(1);
+                        }
+                        WindowDir::Right | WindowDir::Down => {
+                            self.active_pane = (self.active_pane + 1).min(self.panes.len() - 1);
+                        }
+                    }
+                }
+            }
+            EditorEffect::WindowNext => {
+                if !self.panes.is_empty() {
+                    self.active_pane = (self.active_pane + 1) % self.panes.len();
+                }
+            }
+            EditorEffect::WindowClose => {
+                if self.panes.len() > 1 {
+                    self.panes.remove(self.active_pane);
+                    if self.active_pane >= self.panes.len() {
+                        self.active_pane = self.panes.len() - 1;
+                    }
+                } else {
+                    self.apply_effect(EditorEffect::Quit { force: false });
+                }
+            }
+            EditorEffect::ScrollHalfPageDown => self.scroll_by_fraction(1, 2),
+            EditorEffect::ScrollHalfPageUp => self.scroll_by_fraction(-1, 2),
+            EditorEffect::ScrollPageDown => self.scroll_by_fraction(1, 1),
+            EditorEffect::ScrollPageUp => self.scroll_by_fraction(-1, 1),
+            EditorEffect::CenterView => self.align_view(0.5),
+            EditorEffect::TopView => self.align_view(0.0),
+            EditorEffect::BottomView => self.align_view(1.0),
+            EditorEffect::SetOption { name, value } => match name.as_str() {
+                "number" | "nu" => self.options.number = true,
+                "nonumber" | "nonu" => self.options.number = false,
+                "relativenumber" | "rnu" => self.options.relativenumber = true,
+                "norelativenumber" | "nornu" => self.options.relativenumber = false,
+                "diagnostics" => self.options.inline_diagnostics = true,
+                "nodiagnostics" => self.options.inline_diagnostics = false,
+                "tabstop" | "ts" => {
+                    self.status_message = format!("tabstop={}", self.vim.tabstop);
+                }
+                _ => {
+                    self.status_message = format!(
+                        "Option '{name}'{} not recognized",
+                        value.map(|v| format!("={v}")).unwrap_or_default()
+                    );
+                }
+            },
+            EditorEffect::SetTheme(name) => {
+                if let Some(t) = Theme::by_name(&name) {
+                    self.status_message = format!("Theme switched to {}", t.name);
+                    self.theme = t;
+                } else {
+                    self.status_message =
+                        format!("Unknown theme '{name}'. Try: catppuccin, tokyonight, gruvbox, helix");
+                }
+            }
+        }
+    }
+
+    fn trigger_lsp_action<F>(&mut self, f: F)
+    where
+        F: FnOnce(&velix_lsp::LspClient, &Path, usize, usize),
+    {
+        let doc = self.active_doc();
+        let Some(path) = doc.path.clone() else {
+            self.status_message = "LSP requires a saved file on disk".into();
+            return;
+        };
+        let lang = doc.language;
+        let pos = doc.selection.primary().cursor(doc.text.slice(..));
+        let line = doc
+            .text
+            .char_to_line(pos.min(doc.text.len_chars().saturating_sub(1)));
+        let col = pos.saturating_sub(doc.text.line_to_char(line));
+
+        if let Some(client) = self.lsp.get(lang) {
+            f(client, &path, line, col);
+        } else {
+            self.status_message = self.lsp.detailed_info(lang);
+        }
+    }
+
+    fn jump_diagnostic(&mut self, forward: bool) {
+        let doc = self.active_doc_mut();
+        if doc.diagnostics.is_empty() {
+            self.status_message = "No diagnostics in current buffer".into();
+            return;
+        }
+        let pos = doc.selection.primary().cursor(doc.text.slice(..));
+        let cur_line = doc
+            .text
+            .char_to_line(pos.min(doc.text.len_chars().saturating_sub(1)));
+        let target = if forward {
+            doc.diagnostics
+                .iter()
+                .find(|d| d.start_line > cur_line)
+                .or_else(|| doc.diagnostics.first())
+                .cloned()
+        } else {
+            doc.diagnostics
+                .iter()
+                .rev()
+                .find(|d| d.start_line < cur_line)
+                .or_else(|| doc.diagnostics.last())
+                .cloned()
+        };
+        if let Some(d) = target {
+            let ls = doc
+                .text
+                .line_to_char(d.start_line.min(doc.text.len_lines().saturating_sub(1)));
+            doc.selection = Selection::point(ls + d.start_col);
+            self.status_message = format!("Ln {}: {}", d.start_line + 1, d.message);
+        }
+    }
+
+    fn cycle_buffer(&mut self, delta: isize) {
+        if self.documents.len() <= 1 {
+            return;
+        }
+        let cur_id = self.active_doc_id();
+        if let Some(idx) = self.documents.iter().position(|d| d.id == cur_id) {
+            let next = ((idx as isize + delta).rem_euclid(self.documents.len() as isize)) as usize;
+            self.panes[self.active_pane].doc_id = self.documents[next].id;
+            self.panes[self.active_pane].scroll_row = 0;
+            self.ensure_cursor_visible(self.active_pane);
+        }
+    }
+
+    fn scroll_by_fraction(&mut self, sign: isize, denom: usize) {
+        let height = self.panes[self.active_pane].last_height.max(4);
+        let step = (height / denom).max(1);
+        let dir = if sign > 0 {
+            velix_core::Direction::Forward
+        } else {
+            velix_core::Direction::Backward
+        };
+        let doc = self.active_doc_mut();
+        let slice = doc.text.slice(..);
+        doc.selection = doc.selection.clone().transform(|r| {
+            let (p, _) = movement::move_vertically(slice, r.cursor(slice), dir, step, None, false);
+            velix_core::Range::point(p)
+        });
+        let pane = &mut self.panes[self.active_pane];
+        if sign > 0 {
+            pane.scroll_row = pane.scroll_row.saturating_add(step);
+        } else {
+            pane.scroll_row = pane.scroll_row.saturating_sub(step);
+        }
+    }
+
+    fn align_view(&mut self, ratio: f32) {
+        let doc = self.active_doc();
+        let pos = doc.selection.primary().cursor(doc.text.slice(..));
+        let cur_line = doc
+            .text
+            .char_to_line(pos.min(doc.text.len_chars().saturating_sub(1)));
+        let pane = &mut self.panes[self.active_pane];
+        let offset = ((pane.last_height as f32) * ratio) as usize;
+        pane.scroll_row = cur_line.saturating_sub(offset);
+    }
+
+    pub fn ensure_cursor_visible(&mut self, pane_idx: usize) {
+        let doc_id = self.panes[pane_idx].doc_id;
+        let Some(doc) = self.doc_by_id(doc_id) else {
+            return;
+        };
+        let pos = doc.selection.primary().cursor(doc.text.slice(..));
+        let line = if doc.text.len_chars() == 0 {
+            0
+        } else {
+            doc.text.char_to_line(pos.min(doc.text.len_chars() - 1))
+        };
+        let pane = &mut self.panes[pane_idx];
+        let h = pane.last_height.max(1);
+        let off = self.options.scrolloff.min(h / 2);
+        if line < pane.scroll_row + off {
+            pane.scroll_row = line.saturating_sub(off);
+        } else if line + off >= pane.scroll_row + h {
+            pane.scroll_row = (line + off + 1).saturating_sub(h);
+        }
+    }
+
+    pub fn handle_lsp_event(&mut self, ev: LspEvent) {
+        match ev {
+            LspEvent::Initialized {
+                language,
+                server_name,
+            } => {
+                self.lsp.mark_initialized(language);
+                self.status_message = format!("LSP ready: {server_name} ({})", language.name());
+            }
+            LspEvent::Diagnostics { path, diagnostics } => {
+                for doc in &mut self.documents {
+                    if doc.path.as_deref() == Some(path.as_path()) {
+                        doc.diagnostics = diagnostics.clone();
+                    }
+                }
+            }
+            LspEvent::HoverResult { text } => {
+                self.hover_popup = Some(text);
+            }
+            LspEvent::DefinitionResult { path, line, col } => {
+                self.open_in_active_pane(&path, Some(line), Some(col));
+            }
+            LspEvent::ReferencesResult { locations } => {
+                if locations.is_empty() {
+                    self.status_message = "LSP: no references found".into();
+                } else {
+                    let items: Vec<PickerItem> = locations
+                        .into_iter()
+                        .map(|(path, line, col)| {
+                            let rel = path
+                                .strip_prefix(&self.root_dir)
+                                .unwrap_or(&path)
+                                .display()
+                                .to_string();
+                            PickerItem {
+                                label: format!("{rel}:{}:{}", line + 1, col + 1),
+                                detail: None,
+                                target: PickerTarget::File {
+                                    path,
+                                    line: Some(line),
+                                },
+                            }
+                        })
+                        .collect();
+                    let mut p = PickerState::grep(self.root_dir.clone());
+                    p.all_items = items;
+                    p.filtered_indices = (0..p.all_items.len()).collect();
+                    p.refresh_preview();
+                    self.picker = Some(p);
+                }
+            }
+            LspEvent::CompletionResult { items } => {
+                if items.is_empty() {
+                    self.status_message = "LSP: no completions".into();
+                } else {
+                    self.completion_popup = Some(CompletionPopup { items, selected: 0 });
+                }
+            }
+            LspEvent::Status(s) => {
+                self.status_message = s;
+            }
+        }
+    }
+
+    pub fn mode(&self) -> Mode {
+        self.vim.mode
+    }
+}
+
+fn translate_key(ct: CtKeyEvent) -> Option<KeyEvent> {
+    let ctrl = ct.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = ct.modifiers.contains(KeyModifiers::ALT);
+    let code = match ct.code {
+        CtKeyCode::Char(c) => KeyCode::Char(c),
+        CtKeyCode::Enter => KeyCode::Enter,
+        CtKeyCode::Esc => KeyCode::Esc,
+        CtKeyCode::Backspace => KeyCode::Backspace,
+        CtKeyCode::Delete => KeyCode::Delete,
+        CtKeyCode::Tab => KeyCode::Tab,
+        CtKeyCode::BackTab => KeyCode::BackTab,
+        CtKeyCode::Left => KeyCode::Left,
+        CtKeyCode::Right => KeyCode::Right,
+        CtKeyCode::Up => KeyCode::Up,
+        CtKeyCode::Down => KeyCode::Down,
+        CtKeyCode::Home => KeyCode::Home,
+        CtKeyCode::End => KeyCode::End,
+        CtKeyCode::PageUp => KeyCode::PageUp,
+        CtKeyCode::PageDown => KeyCode::PageDown,
+        _ => return None,
+    };
+    Some(KeyEvent { code, ctrl, alt })
+}

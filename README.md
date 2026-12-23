@@ -1,0 +1,67 @@
+# Velix — Vim, 그러나 Helix 엔진을 가진 터미널 에디터
+
+**Velix**는 **Vim의 모달 편집 문법(`Verb → Motion` / 텍스트 오브젝트 / Ex 명령)**을 **Helix 스타일의 현대적 코어 엔진(`Rope` 버퍼, 네이티브 다중 커서 `Selection`, 트랜잭션 기반 `ChangeSet`, 트리형 Undo, Tree-sitter, 내장 퍼지 피커 & 비동기 LSP)** 위에 결합한 Rust 터미널 에디터입니다.
+
+## 아키텍처 (4개 워크스페이스 크레이트)
+
+- **`velix-core`**: Helix 스타일 편집 코어 엔진
+  - `ropey::Rope` 기반 대용량 버퍼
+  - `Selection` (`SmallVec<[Range; 1]>`) — 항상 정렬되고 겹치지 않도록 자동 정규화되는 네이티브 다중 커서
+  - `ChangeSet` / `Transaction` — 다중 커서 동시 편집을 단일 원자적 트랜잭션으로 적용하고, `invert()` 및 `map_pos()`로 커서/마크/진단 위치를 자동 추적
+  - `History` — Revision-tree 기반 Undo/Redo 히스토리 + Insert/Change 세션 단위 그룹 Undo
+  - `Syntax` — `tree-sitter` 증분 파싱, 뷰포트 범위 한정 고속 구문 강조(Rust, Python, JS/TS, JSON, Go, C, TOML), AST 텍스트 오브젝트(`if`/`af`, `ic`/`ac`, `ia`/`aa`, `im`/`am`), AST 선택 확장/축소(`<A-o>`/`<A-i>`), 문서 심볼 추출
+- **`velix-vim`**: Vim 모달 상태 머신 & 파서
+  - `[count][register][operator][count][motion | text-object]` 조합 문법 (`3dw`, `ci"`, `daf`, `"ayiw`, `2dd`, `>>`, `guap`, `gUiw`, `dt)`)
+  - 모든 Vim 연산자가 현재 활성화된 **모든 다중 커서**에 동시에 단일 `Transaction`으로 실행
+  - `Normal`, `Insert`, `Visual`, `VisualLine`, `VisualBlock`(블록 선택을 다중 커서로 매핑해 `I`/`A` 동시 입력 지원), `Replace`, `Command`, `Search`, `MultiCursorRegex` 모드
+  - `.`(Dot Repeat), 다중 커서 대응 레지스터(`""`, `"0`, `"a`-`"z`, `"_`), 마크(`m`/`'`/`` ` ``), Ex 명령(`:w`, `:q`, `:wq`, `:e`, `:%s/pat/rep/g`, `:set`, `:theme`, `:lsp`), Which-Key 힌트
+- **`velix-lsp`**: 설정 없는 내장 비동기 LSP 클라이언트
+  - `tokio` 기반 stdio JSON-RPC 2.0 (`Content-Length` 프레이밍)
+  - 언어별 서버 자동 탐지 (`rust-analyzer`, `pyright-langserver`/`pylsp`, `typescript-language-server`, `gopls`, `clangd`, `vscode-json-language-server`, `taplo`)
+  - `publishDiagnostics`, `hover`, `definition`, `references`, `completion` 지원
+- **`velix-term`**: `ratatui` + `crossterm` 기반 TUI 바이너리 (`velix`)
+  - `nucleo-matcher`(Helix의 퍼지 매처) + `ignore` 기반 파일 피커 / 버퍼 피커 / 실시간 전역 Grep / AST 심볼 피커 / 진단 피커 + 실시간 미리보기
+  - 수직/수평 화면 분할(`<C-w>v`, `<C-w>s`, `<C-w>h/j/k/l`, `<C-w>q`), Which-Key 팝업, 인라인 진단 가상 텍스트, 4종 True-Color 테마(`catppuccin`, `tokyonight`, `gruvbox`, `helix`)
+
+## 빌드 및 실행
+
+```bash
+# 테스트 실행
+cargo test --workspace
+
+# 릴리즈 빌드 및 실행
+cargo run --release -- [파일경로...]
+```
+
+## 핵심 키바인딩
+
+### Vim 모달 문법 (다중 커서 자동 지원)
+| 키 | 동작 |
+|---|---|
+| `d` / `c` / `y` / `>` / `<` + 이동 | 삭제 / 변경 / 복사 / 들여쓰기 (`3dw`, `ci"`, `dt)`, `dd`, `yy`, `D`, `C`) |
+| `v` / `V` / `<C-v>` | 문자 / 줄 / 블록 비주얼 모드 (블록에서 `I` / `A` 동시 입력) |
+| `u` / `<C-r>` / `.` | 그룹 Undo / Redo / Dot Repeat |
+| `/` / `?` / `n` / `N` / `*` / `#` | 정규식 검색 및 단어 검색 |
+| `:w`, `:q`, `:wq`, `:%s/a/b/g`, `:theme <name>` | Ex 명령 |
+
+### Helix 엔진 다중 커서 & Tree-sitter 기능
+| 키 | 동작 |
+|---|---|
+| `<C-n>` | 현재 단어/선택과 동일한 다음 항목에 커서 추가 |
+| `<A-j>` / `<A-k>` | 아래 / 위 줄에 커서 추가 |
+| Visual `s` / `S` | 선택 영역 내 정규식 매치 전체를 다중 커서로 선택 / 분할 |
+| `(` / `)` / `<A-,>` | 주 커서 순환 / 단일 커서로 축소 |
+| `<A-o>` / `<A-i>` | Tree-sitter AST 노드 단위 선택 확장 / 축소 |
+| `if`/`af`, `ic`/`ac`, `ia`/`aa`, `im`/`am` | Tree-sitter 함수 / 클래스·구조체 / 인자 / 주석 텍스트 오브젝트 |
+| `]f` / `[f`, `]c` / `[c` | 다음 / 이전 함수 또는 클래스로 이동 |
+
+### 내장 올인원 Leader (`<Space>`) & LSP
+| 키 | 동작 |
+|---|---|
+| `<Space>f` / `b` / `/` | 퍼지 파일 피커 / 버퍼 스위처 / 전역 Grep |
+| `<Space>s` / `d` | 문서 심볼 피커(Tree-sitter) / LSP 진단 피커 |
+| `K` (`<Space>k`) / `gd` / `gr` | LSP Hover / 정의로 이동 / 참조 찾기 |
+| `]d` / `[d` | 다음 / 이전 진단으로 이동 |
+| Insert `<C-Space>` | LSP 자동완성 팝업 |
+| `<C-w>v` / `s` / `h,j,k,l` / `q` | 화면 분할 및 창 이동/닫기 |
+| `<Space>?` | 키바인딩 도움말 팝업 |

@@ -1,0 +1,153 @@
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExCommand {
+    Write { path: Option<String> },
+    Quit { force: bool },
+    WriteQuit { path: Option<String> },
+    Edit { path: String },
+    BufferNext,
+    BufferPrev,
+    BufferDelete { force: bool },
+    BufferList,
+    GotoLine(usize),
+    Substitute {
+        all_lines: bool,
+        pattern: String,
+        replacement: String,
+        global: bool,
+    },
+    SetOption { name: String, value: Option<String> },
+    Theme(String),
+    LspInfo,
+    Help,
+    Unknown(String),
+}
+
+pub fn parse_ex_command(input: &str) -> ExCommand {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return ExCommand::Unknown(String::new());
+    }
+
+    // Pure line number `:42`
+    if let Ok(line_num) = trimmed.parse::<usize>() {
+        return ExCommand::GotoLine(line_num);
+    }
+
+    // Substitute: `:%s/pat/rep/g` or `:s/pat/rep/g`
+    if let Some(rest) = trimmed.strip_prefix("%s/") {
+        return parse_substitute(true, rest);
+    }
+    if let Some(rest) = trimmed.strip_prefix("s/") {
+        return parse_substitute(false, rest);
+    }
+
+    let mut parts = trimmed.splitn(2, char::is_whitespace);
+    let cmd = parts.next().unwrap_or("");
+    let arg = parts.next().map(|s| s.trim()).filter(|s| !s.is_empty());
+
+    match cmd {
+        "w" | "write" => ExCommand::Write {
+            path: arg.map(ToString::to_string),
+        },
+        "q" | "quit" => ExCommand::Quit { force: false },
+        "q!" | "quit!" => ExCommand::Quit { force: true },
+        "wq" | "x" | "xit" => ExCommand::WriteQuit {
+            path: arg.map(ToString::to_string),
+        },
+        "e" | "edit" => match arg {
+            Some(p) => ExCommand::Edit {
+                path: p.to_string(),
+            },
+            None => ExCommand::Unknown("Usage: :e <path>".to_string()),
+        },
+        "bn" | "bnext" => ExCommand::BufferNext,
+        "bp" | "bprev" | "bprevious" => ExCommand::BufferPrev,
+        "bd" | "bdelete" => ExCommand::BufferDelete { force: false },
+        "bd!" | "bdelete!" => ExCommand::BufferDelete { force: true },
+        "ls" | "buffers" => ExCommand::BufferList,
+        "set" => {
+            if let Some(spec) = arg {
+                if let Some((k, v)) = spec.split_once('=') {
+                    ExCommand::SetOption {
+                        name: k.trim().to_string(),
+                        value: Some(v.trim().to_string()),
+                    }
+                } else {
+                    ExCommand::SetOption {
+                        name: spec.to_string(),
+                        value: None,
+                    }
+                }
+            } else {
+                ExCommand::Unknown("Usage: :set <option>[=<value>]".to_string())
+            }
+        }
+        "theme" | "colorscheme" => ExCommand::Theme(arg.unwrap_or("catppuccin").to_string()),
+        "lsp" | "lsp-info" | "LspInfo" => ExCommand::LspInfo,
+        "h" | "help" => ExCommand::Help,
+        _ => ExCommand::Unknown(format!("Unknown command: :{trimmed}")),
+    }
+}
+
+fn parse_substitute(all_lines: bool, rest: &str) -> ExCommand {
+    let mut segments = Vec::new();
+    let mut cur = String::new();
+    let mut escaped = false;
+    for ch in rest.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            cur.push(ch);
+            continue;
+        }
+        if ch == '/' {
+            segments.push(cur);
+            cur = String::new();
+        } else {
+            cur.push(ch);
+        }
+    }
+    segments.push(cur);
+
+    let pattern = segments.first().cloned().unwrap_or_default();
+    let replacement = segments.get(1).cloned().unwrap_or_default();
+    let flags = segments.get(2).map(|s| s.as_str()).unwrap_or("");
+    let global = flags.contains('g');
+
+    ExCommand::Substitute {
+        all_lines,
+        pattern,
+        replacement,
+        global,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_ex_commands() {
+        assert_eq!(parse_ex_command("42"), ExCommand::GotoLine(42));
+        assert_eq!(
+            parse_ex_command("%s/foo/bar/g"),
+            ExCommand::Substitute {
+                all_lines: true,
+                pattern: "foo".into(),
+                replacement: "bar".into(),
+                global: true,
+            }
+        );
+        assert_eq!(
+            parse_ex_command("w src/main.rs"),
+            ExCommand::Write {
+                path: Some("src/main.rs".into())
+            }
+        );
+        assert_eq!(parse_ex_command("theme tokyonight"), ExCommand::Theme("tokyonight".into()));
+    }
+}

@@ -1,0 +1,9 @@
+[package]
+name = "velix-vim"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+velix-core.workspace = true
+smallvec.workspace = true
+regex.workspace = true
