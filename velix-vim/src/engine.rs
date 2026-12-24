@@ -51,6 +51,8 @@ pub enum EditorEffect {
     ScrollHalfPageUp,
     ScrollPageDown,
     ScrollPageUp,
+    ScrollLineDown(usize),
+    ScrollLineUp(usize),
     CenterView,
     TopView,
     BottomView,
@@ -992,6 +994,18 @@ impl VimEngine {
                 KeyCode::Char('b') => {
                     self.pending.clear();
                     effects.push(EditorEffect::ScrollPageUp);
+                    return;
+                }
+                KeyCode::Char('e') => {
+                    let count = self.pending.effective_count();
+                    self.pending.clear();
+                    effects.push(EditorEffect::ScrollLineDown(count));
+                    return;
+                }
+                KeyCode::Char('y') => {
+                    let count = self.pending.effective_count();
+                    self.pending.clear();
+                    effects.push(EditorEffect::ScrollLineUp(count));
                     return;
                 }
                 _ => return,

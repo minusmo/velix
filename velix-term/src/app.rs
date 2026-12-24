@@ -591,6 +591,8 @@ impl App {
             EditorEffect::ScrollHalfPageUp => self.scroll_by_fraction(-1, 2),
             EditorEffect::ScrollPageDown => self.scroll_by_fraction(1, 1),
             EditorEffect::ScrollPageUp => self.scroll_by_fraction(-1, 1),
+            EditorEffect::ScrollLineDown(count) => self.scroll_lines(count as isize),
+            EditorEffect::ScrollLineUp(count) => self.scroll_lines(-(count as isize)),
             EditorEffect::CenterView => self.align_view(0.5),
             EditorEffect::TopView => self.align_view(0.0),
             EditorEffect::BottomView => self.align_view(1.0),
@@ -714,6 +716,114 @@ impl App {
         }
     }
 
+    fn scroll_lines(&mut self, delta: isize) {
+        if delta == 0 {
+            return;
+        }
+        let doc_id = self.panes[self.active_pane].doc_id;
+        let Some(total_lines) = self
+            .doc_by_id(doc_id)
+            .map(|d| movement::effective_line_count(d.text.slice(..)))
+        else {
+            return;
+        };
+        if total_lines == 0 {
+            return;
+        }
+
+        let pane = &mut self.panes[self.active_pane];
+        let h = pane.last_height.max(1);
+        let off = self.options.scrolloff.min(h.saturating_sub(1) / 2);
+        let max_scroll = total_lines.saturating_sub(1 + off);
+
+        if delta > 0 {
+            pane.scroll_row = pane.scroll_row.saturating_add(delta as usize).min(max_scroll);
+        } else {
+            pane.scroll_row = pane.scroll_row.saturating_sub(delta.unsigned_abs());
+        }
+
+        let scroll_row = pane.scroll_row;
+        let min_line = (scroll_row + off).min(total_lines - 1);
+        let max_line = (scroll_row + h)
+            .saturating_sub(off + 1)
+            .min(total_lines - 1);
+
+        let mode = self.vim.mode;
+        let Some(doc) = self.doc_by_id_mut(doc_id) else {
+            return;
+        };
+        let slice = doc.text.slice(..);
+        let len = slice.len_chars();
+        if len == 0 {
+            return;
+        }
+
+        let primary_pos = doc.selection.primary().cursor(slice);
+        let cur_line = slice
+            .char_to_line(primary_pos.min(len.saturating_sub(1)))
+            .min(total_lines - 1);
+
+        let target_line = if delta > 0 && cur_line < min_line {
+            Some(min_line)
+        } else if delta < 0 && cur_line > max_line {
+            Some(max_line)
+        } else {
+            None
+        };
+
+        if let Some(target_line) = target_line {
+            let line_diff = target_line.abs_diff(cur_line);
+            let dir = if target_line > cur_line {
+                velix_core::Direction::Forward
+            } else {
+                velix_core::Direction::Backward
+            };
+            let new_sel = doc.selection.clone().transform(|r| {
+                let pos = r.cursor(slice);
+                let (new_pos, _) =
+                    movement::move_vertically(slice, pos, dir, line_diff, None, false);
+                match mode {
+                    Mode::Visual => {
+                        let anchor_char = if r.head >= r.anchor {
+                            r.anchor
+                        } else {
+                            r.anchor.saturating_sub(1)
+                        };
+                        if new_pos >= anchor_char {
+                            velix_core::Range::new(anchor_char, (new_pos + 1).min(len))
+                        } else {
+                            velix_core::Range::new((anchor_char + 1).min(len), new_pos)
+                        }
+                    }
+                    Mode::VisualLine => {
+                        let anchor_char = if r.head >= r.anchor {
+                            r.anchor
+                        } else {
+                            r.anchor.saturating_sub(1)
+                        };
+                        let a_line = slice.char_to_line(anchor_char.min(len.saturating_sub(1)));
+                        let t_line = slice.char_to_line(new_pos.min(len.saturating_sub(1)));
+                        let lo = a_line.min(t_line);
+                        let hi = a_line.max(t_line);
+                        let s = slice.line_to_char(lo);
+                        let e = if hi + 1 < slice.len_lines() {
+                            slice.line_to_char(hi + 1)
+                        } else {
+                            len
+                        };
+                        if t_line >= a_line {
+                            velix_core::Range::new(s, e)
+                        } else {
+                            velix_core::Range::new(e, s)
+                        }
+                    }
+                    _ => velix_core::Range::point(new_pos),
+                }
+            });
+            doc.selection = new_sel;
+        }
+    }
+
     fn align_view(&mut self, ratio: f32) {
         let doc = self.active_doc();
         let pos = doc.selection.primary().cursor(doc.text.slice(..));
@@ -738,7 +848,7 @@ impl App {
         };
         let pane = &mut self.panes[pane_idx];
         let h = pane.last_height.max(1);
-        let off = self.options.scrolloff.min(h / 2);
+        let off = self.options.scrolloff.min(h.saturating_sub(1) / 2);
         if line < pane.scroll_row + off {
             pane.scroll_row = line.saturating_sub(off);
         } else if line + off >= pane.scroll_row + h {
@@ -948,5 +1058,84 @@ mod tests {
         });
         f.keys("\n");
         assert_eq!(f.app.active_doc().text.to_string(), "fmt.Println\n");
+    }
+
+    #[test]
+    fn ctrl_e_and_ctrl_y_scroll_viewport_and_clamp_cursor() {
+        let content: String = (1..=60).map(|i| format!("line {i}\n")).collect();
+        let mut f = Fixture::new("scroll-ey", &[("lines.txt", &content)]);
+        f.app.panes[0].last_height = 20;
+        f.app.options.scrolloff = 3;
+
+        let cur_line = |app: &App| -> usize {
+            let doc = app.active_doc();
+            let pos = doc.selection.primary().cursor(doc.text.slice(..));
+            doc.text.char_to_line(pos)
+        };
+
+        // Put cursor in the middle of viewport (line 10, scroll_row 0)
+        f.keys("10j");
+        assert_eq!(cur_line(&f.app), 10);
+        assert_eq!(f.app.panes[0].scroll_row, 0);
+
+        // <C-e> scrolls viewport down by 1 without moving cursor
+        f.app.handle_crossterm_key(CtKeyEvent::new(
+            CtKeyCode::Char('e'),
+            KeyModifiers::CONTROL,
+        ));
+        assert_eq!(f.app.panes[0].scroll_row, 1);
+        assert_eq!(cur_line(&f.app), 10);
+
+        // 10<C-e> scrolls down 10 more lines (scroll_row = 11); min visible line is 11 + 3 = 14,
+        // so cursor is pushed down to line 14
+        f.keys("10");
+        f.app.handle_crossterm_key(CtKeyEvent::new(
+            CtKeyCode::Char('e'),
+            KeyModifiers::CONTROL,
+        ));
+        assert_eq!(f.app.panes[0].scroll_row, 11);
+        assert_eq!(cur_line(&f.app), 14);
+
+        // <C-y> scrolls viewport up by 1 without moving cursor (14 <= 10 + 20 - 4 = 26)
+        f.app.handle_crossterm_key(CtKeyEvent::new(
+            CtKeyCode::Char('y'),
+            KeyModifiers::CONTROL,
+        ));
+        assert_eq!(f.app.panes[0].scroll_row, 10);
+        assert_eq!(cur_line(&f.app), 14);
+
+        // Move cursor near bottom (line 26, scroll_row still 10), then 3<C-y> scrolls to 7
+        // and pulls cursor up to 7 + 20 - 4 = 23
+        f.keys("12j");
+        assert_eq!(cur_line(&f.app), 26);
+        assert_eq!(f.app.panes[0].scroll_row, 10);
+
+        f.keys("3");
+        f.app.handle_crossterm_key(CtKeyEvent::new(
+            CtKeyCode::Char('y'),
+            KeyModifiers::CONTROL,
+        ));
+        assert_eq!(f.app.panes[0].scroll_row, 7);
+        assert_eq!(cur_line(&f.app), 23);
+    }
+
+    #[test]
+    fn ctrl_e_in_visual_mode_extends_selection_instead_of_dropping_it() {
+        let content: String = (1..=40).map(|i| format!("line {i}\n")).collect();
+        let mut f = Fixture::new("scroll-visual", &[("lines.txt", &content)]);
+        f.app.panes[0].last_height = 15;
+        f.app.options.scrolloff = 2;
+
+        // Start Visual mode on line 0, then 5<C-e>
+        f.keys("v5");
+        f.app.handle_crossterm_key(CtKeyEvent::new(
+            CtKeyCode::Char('e'),
+            KeyModifiers::CONTROL,
+        ));
+        assert_eq!(f.app.mode(), Mode::Visual);
+        assert_eq!(f.app.panes[0].scroll_row, 5);
+        let r = f.app.active_doc().selection.primary();
+        assert_eq!(r.anchor, 0);
+        assert!(r.to() > r.from());
     }
 }
