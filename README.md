@@ -30,7 +30,7 @@
 **소스에서 설치** (macOS / Linux — Rust와 C 컴파일러 필요)
 
 ```bash
-cargo install --locked --git https://github.com/minusmo/vilix --tag v0.1.0-alpha.4 velix-term
+cargo install --locked --git https://github.com/minusmo/velix --tag v0.1.0-alpha.4 velix-term
 ```
 
 ## 빌드 및 실행
