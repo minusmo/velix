@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use crossterm::event::{KeyCode as CtKeyCode, KeyEvent as CtKeyEvent, KeyModifiers};
 use tokio::sync::mpsc;
-use velix_core::{movement, Document, DocumentId, Selection, Transaction};
+use velix_core::{movement, Assoc, Document, DocumentId, Range, Selection, Transaction};
 use velix_lsp::{CompletionCandidate, LspEvent, LspManager};
 use velix_vim::{EditorEffect, KeyCode, KeyEvent, Mode, VimEngine, WindowDir};
 
@@ -246,7 +246,17 @@ impl App {
             self.vim.handle_key(doc, key)
         };
 
-        // Sync LSP didChange if document changed
+        self.sync_lsp_change(prev_version);
+
+        for eff in effects {
+            self.apply_effect(eff);
+        }
+
+        self.ensure_cursor_visible(self.active_pane);
+    }
+
+    /// Send the active document to its language server if it changed since `prev_version`.
+    fn sync_lsp_change(&mut self, prev_version: i32) {
         let (new_version, lang, path_opt, full_text) = {
             let doc = self.active_doc();
             (
@@ -265,12 +275,6 @@ impl App {
                 client.did_change(&path, new_version, &text);
             }
         }
-
-        for eff in effects {
-            self.apply_effect(eff);
-        }
-
-        self.ensure_cursor_visible(self.active_pane);
     }
 
     fn handle_picker_key(&mut self, key: CtKeyEvent) {
@@ -390,9 +394,24 @@ impl App {
                     .take()
                     .and_then(|pop| pop.items.into_iter().nth(pop.selected));
                 if let Some(cand) = chosen {
+                    let prev_version = self.active_doc().version;
                     let doc = self.active_doc_mut();
-                    let tx = Transaction::insert(&doc.text, &doc.selection, &cand.insert_text);
-                    doc.commit(tx);
+                    // Replace the identifier typed so far, not just insert after it.
+                    let tx = Transaction::change_by_selection(&doc.text, &doc.selection, |r| {
+                        let end = r.head.min(doc.text.len_chars());
+                        let prefix = doc
+                            .text
+                            .chars_at(end)
+                            .reversed()
+                            .take_while(|c| c.is_alphanumeric() || *c == '_')
+                            .count();
+                        (end - prefix, end, Some(cand.insert_text.clone()))
+                    });
+                    let cursors = doc.selection.clone().transform(|r| {
+                        Range::point(tx.changes.map_pos(r.head, Assoc::After))
+                    });
+                    doc.commit(tx.with_selection(cursors));
+                    self.sync_lsp_change(prev_version);
                 }
                 true
             }
@@ -447,7 +466,7 @@ impl App {
                 self.status_message = "Tip: use <C-n> multi-cursor or :%s/old/new/g to rename!".into();
             }
             EditorEffect::LspCodeAction => {
-                self.status_message = "LSP code actions requested".into();
+                self.status_message = "LSP code actions are not supported yet".into();
             }
             EditorEffect::LspInfo => {
                 let lang = self.active_doc().language;
@@ -455,7 +474,7 @@ impl App {
             }
             EditorEffect::NextDiagnostic => self.jump_diagnostic(true),
             EditorEffect::PrevDiagnostic => self.jump_diagnostic(false),
-            EditorEffect::Save { path, quit } => {
+            EditorEffect::Save { path, quit, force } => {
                 let path_override = path.map(|p| {
                     let pb = PathBuf::from(p);
                     if pb.is_absolute() {
@@ -464,6 +483,14 @@ impl App {
                         self.root_dir.join(pb)
                     }
                 });
+                if let Some(target) = path_override.as_deref() {
+                    let is_own_path = self.active_doc().path.as_deref() == Some(target);
+                    if !force && !is_own_path && target.exists() {
+                        self.status_message =
+                            format!("{} exists (use :w! to overwrite)", target.display());
+                        return;
+                    }
+                }
                 let save_res = self.active_doc_mut().save(path_override);
                 match save_res {
                     Ok(saved_path) => {
@@ -474,7 +501,15 @@ impl App {
                         }
                         self.status_message = format!("Written {}", saved_path.display());
                         if quit {
-                            self.should_quit = true;
+                            match self.documents.iter().find(|d| d.is_modified()) {
+                                Some(unsaved) => {
+                                    self.status_message = format!(
+                                        "Written, but {} has unsaved changes (:bn then :w, or :q! to discard)",
+                                        unsaved.display_name()
+                                    );
+                                }
+                                None => self.should_quit = true,
+                            }
                         }
                     }
                     Err(e) => {
@@ -769,6 +804,13 @@ impl App {
                     self.completion_popup = Some(CompletionPopup { items, selected: 0 });
                 }
             }
+            LspEvent::Exited {
+                language,
+                server_name,
+            } => {
+                self.lsp.mark_exited(language, &server_name);
+                self.status_message = format!("LSP: {server_name} exited ({})", language.name());
+            }
             LspEvent::Status(s) => {
                 self.status_message = s;
             }
@@ -802,4 +844,109 @@ fn translate_key(ct: CtKeyEvent) -> Option<KeyEvent> {
         _ => return None,
     };
     Some(KeyEvent { code, ctrl, alt })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    struct Fixture {
+        dir: PathBuf,
+        app: App,
+    }
+
+    impl Fixture {
+        /// Open `files` (name, content) from a fresh temp directory.
+        fn new(name: &str, files: &[(&str, &str)]) -> Self {
+            let dir = std::env::temp_dir().join(format!("velix-app-{}-{name}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            let paths: Vec<PathBuf> = files
+                .iter()
+                .map(|(file, content)| {
+                    let path = dir.join(file);
+                    fs::write(&path, content).unwrap();
+                    path
+                })
+                .collect();
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let app = App::new(dir.clone(), &paths, tx).unwrap();
+            Self { dir, app }
+        }
+
+        fn keys(&mut self, seq: &str) {
+            for c in seq.chars() {
+                let code = match c {
+                    '\n' => CtKeyCode::Enter,
+                    c => CtKeyCode::Char(c),
+                };
+                self.app
+                    .handle_crossterm_key(CtKeyEvent::new(code, KeyModifiers::NONE));
+            }
+        }
+
+        fn read(&self, file: &str) -> String {
+            fs::read_to_string(self.dir.join(file)).unwrap()
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn write_quit_refuses_to_drop_unsaved_changes_in_other_buffers() {
+        let mut f = Fixture::new("wq-other", &[("a.txt", "aaa\n"), ("b.txt", "bbb\n")]);
+        f.keys("x:bn\nx:wq\n");
+        assert_eq!(f.read("b.txt"), "bb\n");
+        assert!(!f.app.should_quit, "a.txt still has unsaved changes");
+        assert!(f.app.status_message.contains("a.txt"), "{}", f.app.status_message);
+    }
+
+    #[test]
+    fn write_quit_exits_when_every_buffer_is_saved() {
+        let mut f = Fixture::new("wq-clean", &[("a.txt", "aaa\n"), ("b.txt", "bbb\n")]);
+        f.keys("x:wq\n");
+        assert_eq!(f.read("a.txt"), "aa\n");
+        assert!(f.app.should_quit);
+    }
+
+    #[test]
+    fn write_to_another_existing_file_needs_force() {
+        let mut f = Fixture::new("w-clobber", &[("a.txt", "aaa\n")]);
+        fs::write(f.dir.join("other.txt"), "precious\n").unwrap();
+
+        f.keys(":w other.txt\n");
+        assert_eq!(f.read("other.txt"), "precious\n");
+        assert!(f.app.status_message.contains("exists"), "{}", f.app.status_message);
+
+        f.keys(":w! other.txt\n");
+        assert_eq!(f.read("other.txt"), "aaa\n");
+    }
+
+    #[test]
+    fn write_to_the_buffers_own_path_does_not_need_force() {
+        let mut f = Fixture::new("w-self", &[("a.txt", "aaa\n")]);
+        f.keys("x:w a.txt\n");
+        assert_eq!(f.read("a.txt"), "aa\n");
+    }
+
+    #[test]
+    fn accepting_a_completion_replaces_the_typed_prefix() {
+        let mut f = Fixture::new("completion", &[("a.txt", "fmt.Prin\n")]);
+        f.keys("A");
+        f.app.completion_popup = Some(CompletionPopup {
+            items: vec![CompletionCandidate {
+                label: "Println".into(),
+                detail: None,
+                insert_text: "Println".into(),
+            }],
+            selected: 0,
+        });
+        f.keys("\n");
+        assert_eq!(f.app.active_doc().text.to_string(), "fmt.Println\n");
+    }
 }

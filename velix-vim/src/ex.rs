@@ -1,8 +1,8 @@
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExCommand {
-    Write { path: Option<String> },
+    Write { path: Option<String>, force: bool },
     Quit { force: bool },
-    WriteQuit { path: Option<String> },
+    WriteQuit { path: Option<String>, force: bool },
     Edit { path: String },
     BufferNext,
     BufferPrev,
@@ -46,13 +46,15 @@ pub fn parse_ex_command(input: &str) -> ExCommand {
     let arg = parts.next().map(|s| s.trim()).filter(|s| !s.is_empty());
 
     match cmd {
-        "w" | "write" => ExCommand::Write {
+        "w" | "write" | "w!" | "write!" => ExCommand::Write {
             path: arg.map(ToString::to_string),
+            force: cmd.ends_with('!'),
         },
         "q" | "quit" => ExCommand::Quit { force: false },
         "q!" | "quit!" => ExCommand::Quit { force: true },
-        "wq" | "x" | "xit" => ExCommand::WriteQuit {
+        "wq" | "x" | "xit" | "wq!" | "x!" | "xit!" => ExCommand::WriteQuit {
             path: arg.map(ToString::to_string),
+            force: cmd.ends_with('!'),
         },
         "e" | "edit" => match arg {
             Some(p) => ExCommand::Edit {
@@ -145,7 +147,8 @@ mod tests {
         assert_eq!(
             parse_ex_command("w src/main.rs"),
             ExCommand::Write {
-                path: Some("src/main.rs".into())
+                path: Some("src/main.rs".into()),
+                force: false,
             }
         );
         assert_eq!(parse_ex_command("theme tokyonight"), ExCommand::Theme("tokyonight".into()));

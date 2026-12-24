@@ -8,7 +8,7 @@ use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 use tokio::io::BufReader;
 use tokio::process::Command;
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, oneshot, Mutex};
 use url::Url;
 use velix_core::{Diagnostic, DiagnosticSeverity, LanguageId};
 
@@ -44,6 +44,11 @@ pub enum LspEvent {
     },
     CompletionResult {
         items: Vec<CompletionCandidate>,
+    },
+    /// The server process closed its output; it will not answer any more requests.
+    Exited {
+        language: LanguageId,
+        server_name: String,
     },
     Status(String),
 }
@@ -130,6 +135,28 @@ pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
     Url::parse(uri).ok()?.to_file_path().ok()
 }
 
+const INITIALIZE_ID: i64 = 1;
+
+fn initialize_request(root_dir: &Path) -> Value {
+    let root_uri = path_to_uri(root_dir).unwrap_or_else(|_| "file:///".to_string());
+    json!({
+        "jsonrpc": "2.0",
+        "id": INITIALIZE_ID,
+        "method": "initialize",
+        "params": {
+            "processId": std::process::id(),
+            "rootUri": root_uri,
+            "capabilities": {
+                "textDocument": {
+                    "hover": { "contentFormat": ["markdown", "plaintext"] },
+                    "completion": { "completionItem": { "snippetSupport": false } },
+                    "publishDiagnostics": {}
+                }
+            }
+        }
+    })
+}
+
 pub struct LspClient {
     pub language: LanguageId,
     pub server_name: String,
@@ -165,13 +192,30 @@ impl LspClient {
             .ok_or_else(|| anyhow!("failed to open LSP stdout"))?;
 
         let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<Value>();
-        let pending: Arc<Mutex<HashMap<i64, PendingKind>>> = Arc::new(Mutex::new(HashMap::new()));
+        let (ready_tx, ready_rx) = oneshot::channel::<()>();
+        let pending: Arc<Mutex<HashMap<i64, PendingKind>>> = Arc::new(Mutex::new(HashMap::from([
+            (INITIALIZE_ID, PendingKind::Initialize),
+        ])));
 
-        // Writer task
+        // Writer task. The protocol forbids sending anything but `initialize` until the
+        // server has answered it, so everything else waits in `outbound_rx` until then.
+        let init_req = initialize_request(root_dir);
         tokio::spawn(async move {
-            while let Some(msg) = outbound_rx.recv().await {
-                if write_message(&mut stdin, &msg).await.is_err() {
-                    break;
+            let handshake = async {
+                write_message(&mut stdin, &init_req).await?;
+                ready_rx.await?;
+                let initialized = json!({
+                    "jsonrpc": "2.0",
+                    "method": "initialized",
+                    "params": {}
+                });
+                write_message(&mut stdin, &initialized).await
+            };
+            if handshake.await.is_ok() {
+                while let Some(msg) = outbound_rx.recv().await {
+                    if write_message(&mut stdin, &msg).await.is_err() {
+                        break;
+                    }
                 }
             }
             let _ = child.kill().await;
@@ -179,25 +223,31 @@ impl LspClient {
 
         // Reader task
         let pending_reader = Arc::clone(&pending);
-        let outbound_reader = outbound_tx.clone();
         let server_name = spec.command.to_string();
         let server_name_task = server_name.clone();
         tokio::spawn(async move {
+            let mut ready_tx = Some(ready_tx);
             let mut reader = BufReader::new(stdout);
             while let Ok(Some(msg)) = read_message(&mut reader).await {
                 // Response to our request
                 if let Some(id) = msg.get("id").and_then(|v| v.as_i64()) {
                     if msg.get("method").is_none() {
                         let kind = pending_reader.lock().await.remove(&id);
-                        if let Some(kind) = kind {
-                            handle_response(
-                                kind,
-                                &msg,
-                                language,
-                                &server_name_task,
-                                &outbound_reader,
-                                &event_tx,
-                            );
+                        match kind {
+                            Some(PendingKind::Initialize) => {
+                                if msg.get("error").is_some() {
+                                    break;
+                                }
+                                if let Some(ready) = ready_tx.take() {
+                                    let _ = ready.send(());
+                                }
+                                let _ = event_tx.send(LspEvent::Initialized {
+                                    language,
+                                    server_name: server_name_task.clone(),
+                                });
+                            }
+                            Some(kind) => handle_response(kind, &msg, &event_tx),
+                            None => {}
                         }
                         continue;
                     }
@@ -211,43 +261,20 @@ impl LspClient {
                     }
                 }
             }
+            let _ = event_tx.send(LspEvent::Exited {
+                language,
+                server_name: server_name_task,
+            });
         });
 
-        let client = Self {
+        Ok(Self {
             language,
             server_name,
             outbound_tx,
             pending,
-            next_id: AtomicI64::new(1),
+            next_id: AtomicI64::new(INITIALIZE_ID + 1),
             initialized: false,
-        };
-
-        // Send initialize handshake immediately
-        let root_uri = path_to_uri(root_dir).unwrap_or_else(|_| "file:///".to_string());
-        let id = client.next_id.fetch_add(1, Ordering::SeqCst);
-        let pending_init = Arc::clone(&client.pending);
-        tokio::spawn(async move {
-            pending_init.lock().await.insert(id, PendingKind::Initialize);
-        });
-        let init_req = json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": "initialize",
-            "params": {
-                "processId": std::process::id(),
-                "rootUri": root_uri,
-                "capabilities": {
-                    "textDocument": {
-                        "hover": { "contentFormat": ["markdown", "plaintext"] },
-                        "completion": { "completionItem": { "snippetSupport": false } },
-                        "publishDiagnostics": {}
-                    }
-                }
-            }
-        });
-        let _ = client.outbound_tx.send(init_req);
-
-        Ok(client)
+        })
     }
 
     pub fn notify(&self, method: &str, params: Value) {
@@ -373,24 +400,12 @@ impl LspClient {
 fn handle_response(
     kind: PendingKind,
     msg: &Value,
-    language: LanguageId,
-    server_name: &str,
-    outbound: &mpsc::UnboundedSender<Value>,
     event_tx: &mpsc::UnboundedSender<LspEvent>,
 ) {
     let result = msg.get("result");
     match kind {
-        PendingKind::Initialize => {
-            let _ = outbound.send(json!({
-                "jsonrpc": "2.0",
-                "method": "initialized",
-                "params": {}
-            }));
-            let _ = event_tx.send(LspEvent::Initialized {
-                language,
-                server_name: server_name.to_string(),
-            });
-        }
+        // Consumed by the reader task, which completes the handshake.
+        PendingKind::Initialize => {}
         PendingKind::Hover => {
             if let Some(text) = parse_hover(result) {
                 let _ = event_tx.send(LspEvent::HoverResult { text });
@@ -532,7 +547,9 @@ fn parse_completions(result: Option<&Value>) -> Vec<CompletionCandidate> {
                 .and_then(|v| v.as_str())
                 .map(ToString::to_string);
             let insert_text = item
-                .get("insertText")
+                .get("textEdit")
+                .and_then(|v| v.get("newText"))
+                .or_else(|| item.get("insertText"))
                 .and_then(|v| v.as_str())
                 .unwrap_or(&label)
                 .to_string();
@@ -599,6 +616,13 @@ impl LspManager {
         }
     }
 
+    /// Forget a server that died so requests report it instead of silently going nowhere.
+    pub fn mark_exited(&mut self, language: LanguageId, server_name: &str) {
+        self.clients.remove(&language);
+        self.unavailable
+            .insert(language, format!("{server_name} exited"));
+    }
+
     pub fn get(&self, language: LanguageId) -> Option<&LspClient> {
         self.clients.get(&language)
     }
@@ -655,5 +679,77 @@ mod tests {
         assert_eq!(diags[0].severity, DiagnosticSeverity::Error);
         assert_eq!(diags[0].start_line, 3);
         assert_eq!(diags[0].message, "cannot find value `x`");
+    }
+
+    #[test]
+    fn completion_prefers_the_servers_text_edit() {
+        let result = json!([{
+            "label": " printf(const char *, ...)",
+            "insertText": "printf",
+            "textEdit": {
+                "range": {
+                    "start": { "line": 0, "character": 0 },
+                    "end": { "line": 0, "character": 3 }
+                },
+                "newText": "printf_edit"
+            }
+        }]);
+        let items = parse_completions(Some(&result));
+        assert_eq!(items[0].insert_text, "printf_edit");
+    }
+
+    #[cfg(unix)]
+    mod handshake {
+        use super::*;
+        use std::time::Duration;
+
+        /// Run `script` as a language server; `$1` is a file where it logs what it receives.
+        async fn received_by_server(name: &str, script: &'static str) -> String {
+            let log = std::env::temp_dir().join(format!("velix-lsp-{}-{name}", std::process::id()));
+            let log_arg: &'static str = Box::leak(log.display().to_string().into_boxed_str());
+            let args: &'static [&'static str] = Box::leak(vec!["-c", script, "sh", log_arg].into());
+            let spec = ServerSpec { command: "sh", args };
+
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let client =
+                LspClient::spawn(LanguageId::Rust, &spec, &std::env::temp_dir(), tx).unwrap();
+            client.did_open(Path::new("/tmp/demo.rs"), "rust", 0, "fn main() {}");
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let received = std::fs::read_to_string(&log).unwrap();
+            let _ = std::fs::remove_file(&log);
+            received
+        }
+
+        #[tokio::test]
+        async fn sends_nothing_but_initialize_until_the_server_responds() {
+            let received = received_by_server("silent", "cat > \"$1\"").await;
+            assert!(received.contains("\"initialize\""), "{received}");
+            assert!(!received.contains("didOpen"), "{received}");
+        }
+
+        #[tokio::test]
+        async fn sends_initialized_before_queued_notifications() {
+            let received = received_by_server(
+                "ready",
+                r#"printf 'Content-Length: 36\r\n\r\n{"jsonrpc":"2.0","id":1,"result":{}}'; cat > "$1""#,
+            )
+            .await;
+            let initialized = received.find("\"initialized\"").expect("initialized sent");
+            let did_open = received.find("didOpen").expect("didOpen sent");
+            assert!(initialized < did_open, "{received}");
+        }
+
+        #[tokio::test]
+        async fn reports_when_the_server_exits() {
+            let spec = ServerSpec { command: "sh", args: &["-c", "exit 1"] };
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let _client =
+                LspClient::spawn(LanguageId::Rust, &spec, &std::env::temp_dir(), tx).unwrap();
+            let event = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await;
+            assert!(
+                matches!(event, Ok(Some(LspEvent::Exited { language: LanguageId::Rust, .. }))),
+                "{event:?}"
+            );
+        }
     }
 }
