@@ -355,6 +355,7 @@ impl VimEngine {
                         ("u", "Lowercase operator"),
                         ("U", "Uppercase operator"),
                         ("~", "Toggle case operator"),
+                        ("J", "Join lines as they are"),
                     ],
                 )),
                 PrefixKey::LeftBracket => Some((
@@ -1302,15 +1303,7 @@ impl VimEngine {
                     return;
                 }
                 'J' => {
-                    self.forget_repeat();
-                    self.join_lines(doc, 1);
-                    let slice = doc.text.slice(..);
-                    doc.selection = doc.selection.clone().transform(|r| {
-                        Range::point(movement::clamp_normal_pos(slice, r.from()))
-                    });
-                    self.mode = Mode::Normal;
-                    self.visual_block_origin = None;
-                    self.pending.clear();
+                    self.join(doc, false);
                     return;
                 }
                 'I' if self.mode == Mode::VisualBlock => {
@@ -1592,13 +1585,7 @@ impl VimEngine {
                 self.finish_repeat_recording();
                 self.pending.clear();
             }
-            'J' => {
-                self.begin_repeat_recording();
-                let joins = self.pending.effective_count().max(2) - 1;
-                self.join_lines(doc, joins);
-                self.finish_repeat_recording();
-                self.pending.clear();
-            }
+            'J' => self.join(doc, false),
 
             // Insert entry
             'i' => {
@@ -1817,6 +1804,9 @@ impl VimEngine {
                     if let Some((m, sel)) = self.last_visual.clone() {
                         self.mode = m;
                         doc.selection = sel.clamp(doc.text.len_chars());
+                        if m == Mode::VisualLine {
+                            self.expand_selection_to_lines(doc);
+                        }
                     }
                 }
                 'u' => {
@@ -1840,6 +1830,7 @@ impl VimEngine {
                         self.pending.operator = Some(Operator::ToggleCase);
                     }
                 }
+                'J' => self.join(doc, true),
                 _ => self.pending.clear(),
             },
             PrefixKey::LeftBracket => match c {
@@ -2712,38 +2703,129 @@ impl VimEngine {
         }
     }
 
-    /// Join every line each selection spans, and at least `min_joins` line breaks from
-    /// the first one.
-    fn join_lines(&mut self, doc: &mut Document, min_joins: usize) {
-        let slice = doc.text.slice(..);
-        let len = slice.len_chars();
-        let total = movement::effective_line_count(slice);
-        let mut lines = Vec::new();
-        for r in doc.selection.iter() {
-            let last_char = r.to().saturating_sub(1).max(r.from());
-            let first = slice.char_to_line(r.from().min(len.saturating_sub(1)));
-            let last = slice.char_to_line(last_char.min(len.saturating_sub(1)));
-            let end = last.max(first + min_joins).min(total.saturating_sub(1));
-            lines.extend(first..end);
+    /// `J` and `gJ`: join the lines each selection spans, or `count` lines in Normal mode.
+    /// `gJ` (`keep_whitespace`) neither removes indentation nor adds a space.
+    fn join(&mut self, doc: &mut Document, keep_whitespace: bool) {
+        let visual = self.mode.is_visual();
+        let min_joins = if visual {
+            1
+        } else {
+            self.pending.effective_count().max(2) - 1
+        };
+        let has_operator = self.pending.operator.is_some();
+        self.pending.clear();
+        if has_operator {
+            self.failed = true;
+            return;
         }
+
+        if visual {
+            self.forget_repeat();
+            self.last_visual = Some((self.mode, doc.selection.clone()));
+            if self.mode == Mode::VisualBlock {
+                // A block has one range per line, but its lines are joined together.
+                let ranges = doc.selection.ranges();
+                let last = ranges[ranges.len() - 1];
+                let end = last.to().max(last.from() + 1);
+                doc.selection = Selection::single(ranges[0].from(), end);
+            }
+            self.mode = Mode::Normal;
+            self.visual_block_origin = None;
+        }
+
+        let tx = Self::join_transaction(doc, min_joins, keep_whitespace);
+        // Undo returns to the selection before the commit, so leave no visual range in it.
+        Self::collapse_to_start(doc);
+        let Some(tx) = tx else {
+            self.failed = true;
+            return;
+        };
+        if visual {
+            if let Some((_, selection)) = &mut self.last_visual {
+                *selection = selection.map(&tx.changes);
+            }
+        } else {
+            self.begin_repeat_recording();
+            self.finish_repeat_recording();
+        }
+        doc.commit(tx);
+        Self::collapse_to_start(doc);
+    }
+
+    fn collapse_to_start(doc: &mut Document) {
+        let slice = doc.text.slice(..);
+        doc.selection = doc
+            .selection
+            .clone()
+            .transform(|r| Range::point(movement::clamp_normal_pos(slice, r.from())));
+    }
+
+    /// Join every line each selection spans, and at least `min_joins` line breaks from its
+    /// first line. Each cursor ends up where its last line was attached. `None` if there is
+    /// no line to join.
+    fn join_transaction(
+        doc: &Document,
+        min_joins: usize,
+        keep_whitespace: bool,
+    ) -> Option<Transaction> {
+        let slice = doc.text.slice(..);
+        let last_pos = slice.len_chars().saturating_sub(1);
+        let last_line = movement::effective_line_count(slice) - 1;
+        // The lines of a selection that get the following line attached.
+        let joined_lines = |r: &Range| {
+            let first = slice.char_to_line(r.from().min(last_pos));
+            let last_char = r.to().saturating_sub(1).max(r.from());
+            let last = slice.char_to_line(last_char.min(last_pos));
+            first..last.max(first + min_joins).min(last_line)
+        };
+        let mut lines: Vec<usize> = doc.selection.iter().flat_map(joined_lines).collect();
         lines.sort_unstable();
         lines.dedup();
 
+        let last_char = |from: usize, to: usize| (from < to).then(|| slice.char(to - 1));
         let mut edits = Vec::new();
+        let mut previous = None;
+        // The last character of the part attached last, and whether all parts were empty.
+        let mut tail = None;
+        let mut all_empty = true;
         for line in lines {
             let eol = movement::line_end_exclusive(slice, line);
-            let next_start = slice.line_to_char(line + 1);
-            let mut next_non_ws = next_start;
-            let next_end = movement::line_end_exclusive(slice, line + 1);
-            while next_non_ws < next_end && slice.char(next_non_ws).is_whitespace() {
-                next_non_ws += 1;
+            if line == 0 || previous != Some(line - 1) {
+                tail = last_char(slice.line_to_char(line), eol);
+                all_empty = tail.is_none();
             }
-            edits.push((eol, next_non_ws, Some(" ".to_string())));
+            previous = Some(line);
+
+            let mut start = slice.line_to_char(line + 1);
+            let end = movement::line_end_exclusive(slice, line + 1);
+            while !keep_whitespace && start < end && matches!(slice.char(start), ' ' | '\t') {
+                start += 1;
+            }
+            // Like Vim, add no space after whitespace, before `)`, or if either side is empty.
+            let add_space = !keep_whitespace
+                && !all_empty
+                && !matches!(tail, Some(' ' | '\t'))
+                && start < end
+                && slice.char(start) != ')';
+            edits.push((eol, start, add_space.then(|| " ".to_string())));
+            tail = last_char(start, end);
+            all_empty &= tail.is_none();
         }
-        if !edits.is_empty() {
-            let tx = Transaction::change(&doc.text, edits);
-            doc.commit(tx);
+        if edits.is_empty() {
+            return None;
         }
+
+        let tx = Transaction::change(&doc.text, edits);
+        let selection = doc.selection.clone().transform(|r| {
+            let joined = joined_lines(&r);
+            let pos = if joined.is_empty() {
+                r.from()
+            } else {
+                movement::line_end_exclusive(slice, joined.end - 1)
+            };
+            Range::point(tx.changes.map_pos(pos, velix_core::Assoc::Before))
+        });
+        Some(tx.with_selection(selection))
     }
 
     fn open_line(&mut self, doc: &mut Document, below: bool) {
@@ -3090,6 +3172,125 @@ mod tests {
     #[test]
     fn join_honours_count() {
         assert_eq!(edit("a\nb\nc\nd\n", "3J"), "a b c\nd\n");
+    }
+
+    /// Text and cursor after `keys`. The join tests expect what Vim 9.2 does (CRLF aside).
+    fn edit_at(text: &str, keys: &str) -> (String, usize) {
+        let (mut doc, mut vim) = doc_with(text);
+        run(&mut vim, &mut doc, keys);
+        assert_eq!(vim.mode, Mode::Normal, "{keys} on {text:?}");
+        let cursor = doc.selection.primary().cursor(doc.text.slice(..));
+        (doc.text.to_string(), cursor)
+    }
+
+    #[test]
+    fn join_puts_a_space_only_where_vim_does() {
+        for (text, keys, expected) in [
+            ("a \nb\n", "VjJ", "a b\n"),
+            ("a  \nb\n", "VjJ", "a  b\n"),
+            ("a\t\nb\n", "VjJ", "a\tb\n"),
+            ("f(\n  )\n", "VjJ", "f()\n"),
+            ("a\n\nb\n", "VjjJ", "a b\n"),
+            ("a\n\n\nb\n", "V3jJ", "a b\n"),
+            ("a\n   \nb\n", "VjjJ", "a b\n"),
+            ("a \n\nb\n", "VjjJ", "a  b\n"),
+            ("a\n\n", "VjJ", "a\n"),
+            ("\nb\n", "VjJ", "b\n"),
+            ("\n\nb\n", "VjjJ", "b\n"),
+            ("  \n  b\n", "VjJ", "  b\n"),
+            ("foo\n  bar\n\tbaz\n", "VGJ", "foo bar baz\n"),
+            ("a\n\u{3000}b\n", "VjJ", "a \u{3000}b\n"),
+            ("a\r\nb\r\n", "VjJ", "a b\r\n"),
+            ("a\nb", "VjJ", "a b"),
+            ("a\n\n", "J", "a\n"),
+        ] {
+            assert_eq!(edit(text, keys), expected, "{keys} on {text:?}");
+        }
+    }
+
+    #[test]
+    fn join_leaves_the_cursor_where_the_last_line_was_attached() {
+        for (text, keys, expected) in [
+            ("a\nb\nc\n", "VjJ", ("a b\nc\n", 1)),
+            ("a\nb\nc\nd\n", "jjVkJ", ("a\nb c\nd\n", 3)),
+            ("foo\n  bar\n\tbaz\n", "VGJ", ("foo bar baz\n", 7)),
+            ("f(\n  )\n", "VjJ", ("f()\n", 2)),
+            ("a\n\n", "VjJ", ("a\n", 0)),
+            ("a\nb\nc\nd\n", "3J", ("a b c\nd\n", 3)),
+            ("a\nb\nc\nd\n", "J.", ("a b c\nd\n", 3)),
+        ] {
+            let expected = (expected.0.to_string(), expected.1);
+            assert_eq!(edit_at(text, keys), expected, "{keys} on {text:?}");
+        }
+    }
+
+    #[test]
+    fn g_join_keeps_whitespace_and_adds_none() {
+        for (text, keys, expected) in [
+            ("foo\n  bar\n\tbaz\n", "VGgJ", ("foo  bar\tbaz\n", 8)),
+            ("a\nb\nc\nd\n", "VgJ", ("ab\nc\nd\n", 1)),
+            ("a \n)b\n", "VjgJ", ("a )b\n", 2)),
+            ("a\n\nb\n", "VjjgJ", ("ab\n", 1)),
+            ("a\nb\nc\nd\n", "gJ", ("ab\nc\nd\n", 1)),
+            ("a\nb\nc\nd\n", "3gJ", ("abc\nd\n", 2)),
+            ("a\nb\nc\nd\n", "gJ.", ("abc\nd\n", 2)),
+        ] {
+            let expected = (expected.0.to_string(), expected.1);
+            assert_eq!(edit_at(text, keys), expected, "{keys} on {text:?}");
+        }
+    }
+
+    #[test]
+    fn block_join_joins_only_the_selected_lines() {
+        for (text, keys, expected) in [
+            ("hello\nworld\nx\ny\n", "<C-v>jlJ", ("hello world\nx\ny\n", 5)),
+            ("hello\nworld\nx\ny\n", "<C-v>jgJ", ("helloworld\nx\ny\n", 5)),
+            ("hello\n\nx\ny\n", "l<C-v>jjJ", ("hello x\ny\n", 5)),
+            ("hello\nx\ny\nzz\n", "ll<C-v>jjJ", ("hello x y\nzz\n", 7)),
+            ("a\nb\n\nc\n", "<C-v>jjJ", ("a b\nc\n", 2)),
+        ] {
+            let expected = (expected.0.to_string(), expected.1);
+            assert_eq!(edit_at(text, keys), expected, "{keys} on {text:?}");
+        }
+    }
+
+    #[test]
+    fn join_applies_to_every_selection() {
+        let (mut doc, mut vim) = doc_with("x1\na\nb\nx2\nc\nd\n");
+        run(&mut vim, &mut doc, "VGsx\\d<CR>J");
+        assert_eq!(doc.text.to_string(), "x1 a\nb\nx2 c\nd\n");
+        let cursors: Vec<_> = doc.selection.iter().map(|r| r.head).collect();
+        assert_eq!(cursors, [2, 9]);
+    }
+
+    #[test]
+    fn visual_join_is_one_undo_step_and_can_be_reselected() {
+        let text = "a\nb\nc\nd\n";
+        assert_eq!(edit_at(text, "jVjJu"), (text.to_string(), 2));
+        assert_eq!(edit("a\nb\nc\nd\n", "VjJgvd"), "c\nd\n");
+        assert_eq!(edit("a\nb\nc\nd\n", "VJgvd"), "c\nd\n");
+    }
+
+    #[test]
+    fn join_with_no_next_line_fails_and_changes_nothing() {
+        for (text, keys) in [
+            ("a\nb", "jVJ"),
+            ("a\nb\n", "jVgJ"),
+            ("a\nb\n", "jJ"),
+            ("a\nb\n", "jgJ"),
+            ("", "J"),
+            ("a\nb\n", "dJ"),
+            ("a\nb\n", "dgJ"),
+        ] {
+            let (mut doc, mut vim) = doc_with(text);
+            run(&mut vim, &mut doc, keys);
+            assert!(vim.take_failed(), "{keys} on {text:?} should fail");
+            assert_eq!(doc.text.to_string(), text, "{keys}");
+            assert_eq!(vim.mode, Mode::Normal, "{keys}");
+        }
+        let (mut doc, mut vim) = doc_with("a\nb\n");
+        run(&mut vim, &mut doc, "VjJ");
+        assert!(!vim.take_failed());
     }
 
     #[test]
