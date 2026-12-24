@@ -2,6 +2,17 @@
 
 이 프로젝트의 주요 변경 사항을 기록합니다. 버전은 [Semantic Versioning](https://semver.org/lang/ko/)을 따릅니다.
 
+## [0.1.0-alpha.2] - 2026-12-24
+
+### 변경
+
+- `monochrome` 컬러스킴(`minusmo/nvim_new/colors/monochrome.lua`)을 기본 테마로 적용
+  - 종이 배경(`#f9f9f9`) + 6단계 그레이 잉크 팔레트 및 Bold/Italic 타이포그래피 기반 구문 강조
+  - 모드 반응형 주 커서 색상(Normal `#D9A21B`, Insert `#E8661C`, Visual `#4A86D4`) 및 슬레이트 블루 보조 커서(`#4B6B94`)
+  - 고대비 반전 검색 강조(`#111111` 배경 / `#fafafa` 굵은 글자)
+- `:theme monochrome`(별칭 `mono`, `default`) 추가 및 인자 없는 `:theme` 기본값 변경
+- Linux (`x86_64-unknown-linux-gnu`) 사전 빌드 바이너리 제공
+
 ## [0.1.0-alpha.1] - 2026-12-23
 
 첫 알파 버전입니다. 일상적인 편집을 시험해볼 수 있는 단계이며, 중요한 파일은 버전 관리(Git 등) 아래에서 편집하기를 권장합니다.
@@ -39,4 +50,5 @@
 - TypeScript 파일은 JavaScript 문법으로 강조합니다.
 - 사전 빌드 바이너리는 macOS(Apple Silicon)만 제공합니다. Linux와 Windows에서는 테스트하지 않았습니다.
 
+[0.1.0-alpha.2]: https://github.com/minusmo/vilix/compare/v0.1.0-alpha.1...v0.1.0-alpha.2
 [0.1.0-alpha.1]: https://github.com/minusmo/vilix/releases/tag/v0.1.0-alpha.1
