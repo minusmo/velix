@@ -21,7 +21,7 @@
   - `publishDiagnostics`, `hover`, `definition`, `references`, `completion` 지원
 - **`velix-term`**: `ratatui` + `crossterm` 기반 TUI 바이너리 (`velix`)
   - `nucleo-matcher`(Helix의 퍼지 매처) + `ignore` 기반 파일 피커 / 버퍼 피커 / 실시간 전역 Grep / AST 심볼 피커 / 진단 피커 + 실시간 미리보기
-  - 수직/수평 화면 분할(`<C-w>v`, `<C-w>s`, `<C-w>h/j/k/l`, `<C-w>q`), Which-Key 팝업, 인라인 진단 가상 텍스트, 4종 True-Color 테마(`catppuccin`, `tokyonight`, `gruvbox`, `helix`)
+  - 수직/수평 화면 분할(`<C-w>v`, `<C-w>s`, `<C-w>h/j/k/l`, `<C-w>q`), Which-Key 팝업, 인라인 진단 가상 텍스트, 5종 True-Color 테마(기본: `monochrome`, 외 `catppuccin`, `tokyonight`, `gruvbox`, `helix`)
 
 ## 빌드 및 실행
 

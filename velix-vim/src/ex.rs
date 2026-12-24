@@ -82,7 +82,7 @@ pub fn parse_ex_command(input: &str) -> ExCommand {
                 ExCommand::Unknown("Usage: :set <option>[=<value>]".to_string())
             }
         }
-        "theme" | "colorscheme" => ExCommand::Theme(arg.unwrap_or("catppuccin").to_string()),
+        "theme" | "colorscheme" => ExCommand::Theme(arg.unwrap_or("monochrome").to_string()),
         "lsp" | "lsp-info" | "LspInfo" => ExCommand::LspInfo,
         "h" | "help" => ExCommand::Help,
         _ => ExCommand::Unknown(format!("Unknown command: :{trimmed}")),

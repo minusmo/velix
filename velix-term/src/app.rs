@@ -83,7 +83,7 @@ impl App {
             split_axis: SplitAxis::Vertical,
             vim: VimEngine::new(),
             lsp: LspManager::new(root_dir, lsp_tx),
-            theme: Theme::catppuccin_mocha(),
+            theme: Theme::monochrome(),
             options: EditorOptions::default(),
             picker: None,
             hover_popup: None,
@@ -582,7 +582,7 @@ impl App {
                     self.theme = t;
                 } else {
                     self.status_message =
-                        format!("Unknown theme '{name}'. Try: catppuccin, tokyonight, gruvbox, helix");
+                        format!("Unknown theme '{name}'. Try: monochrome, catppuccin, tokyonight, gruvbox, helix");
                 }
             }
         }

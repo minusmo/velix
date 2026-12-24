@@ -278,7 +278,8 @@ fn render_pane(frame: &mut Frame, app: &App, pane_idx: usize, area: Rect) {
             {
                 style = Style::default()
                     .fg(app.theme.search_match_fg)
-                    .bg(app.theme.search_match_bg);
+                    .bg(app.theme.search_match_bg)
+                    .add_modifier(Modifier::BOLD);
             }
 
             // Selection / Multi-cursor highlight
@@ -286,10 +287,7 @@ fn render_pane(frame: &mut Frame, app: &App, pane_idx: usize, area: Rect) {
                 style = style.bg(app.theme.selection_bg);
             }
             if is_active && is_primary_cur {
-                style = Style::default()
-                    .fg(app.theme.primary_cursor_fg)
-                    .bg(app.theme.primary_cursor_bg)
-                    .add_modifier(Modifier::BOLD);
+                style = app.theme.primary_cursor_style(app.vim.mode);
             } else if is_active && is_secondary_cur {
                 style = Style::default()
                     .fg(app.theme.secondary_cursor_fg)
@@ -399,7 +397,7 @@ fn render_welcome_screen(frame: &mut Frame, app: &App, area: Rect) {
             Span::styled("  <Space>? ", Style::default().fg(app.theme.syn_keyword).add_modifier(Modifier::BOLD)),
             Span::styled("Full keybinding reference", Style::default().fg(app.theme.fg)),
             Span::styled("  :theme     ", Style::default().fg(app.theme.syn_function).add_modifier(Modifier::BOLD)),
-            Span::styled("catppuccin | tokyonight | gruvbox | helix", Style::default().fg(app.theme.fg)),
+            Span::styled("monochrome (default) | catppuccin | tokyonight | gruvbox | helix", Style::default().fg(app.theme.fg)),
         ]),
         Line::from(""),
         Line::from(Span::styled(
@@ -785,7 +783,7 @@ fn render_help_modal(frame: &mut Frame, app: &App, area: Rect) {
         Line::from("  <Space>s / d / k       Document Symbols / LSP Diagnostics / LSP Hover (`K`)"),
         Line::from("  gd / gr / ]d / [d      LSP Go to Definition / References / Next-Prev Diagnostic"),
         Line::from("  <C-w>v / s / h,j,k,l   Vertical/Horizontal splits & navigation"),
-        Line::from("  :w :q :wq :e :%s/a/b/g :theme catppuccin|tokyonight|gruvbox|helix  :lsp"),
+        Line::from("  :w :q :wq :e :%s/a/b/g :theme monochrome|catppuccin|tokyonight|gruvbox|helix"),
         Line::from(""),
         Line::from(Span::styled("Press Esc, q, or Enter to close.", Style::default().fg(app.theme.muted))),
     ];
@@ -826,8 +824,30 @@ mod tests {
     use super::*;
     use crossterm::event::{KeyCode as CtKeyCode, KeyEvent as CtKeyEvent, KeyModifiers};
     use ratatui::backend::TestBackend;
+    use ratatui::style::Color;
     use ratatui::Terminal;
     use tokio::sync::mpsc;
+
+    #[test]
+    fn default_theme_is_monochrome_with_mode_cursors() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let root = std::env::current_dir().unwrap();
+        let app = App::new(root, &[], tx).unwrap();
+        assert_eq!(app.theme.name, "monochrome");
+        assert_eq!(app.theme.bg, Color::Rgb(249, 249, 249));
+        assert_eq!(
+            app.theme.primary_cursor_style(Mode::Normal).bg,
+            Some(Color::Rgb(217, 162, 27))
+        );
+        assert_eq!(
+            app.theme.primary_cursor_style(Mode::Insert).bg,
+            Some(Color::Rgb(232, 102, 28))
+        );
+        assert_eq!(
+            app.theme.primary_cursor_style(Mode::Visual).bg,
+            Some(Color::Rgb(74, 134, 212))
+        );
+    }
 
     #[test]
     fn renders_editor_multicursor_and_which_key_without_panic() {
