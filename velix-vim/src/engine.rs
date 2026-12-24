@@ -6,7 +6,7 @@ use velix_core::{
 };
 
 use crate::ex::{parse_ex_command, ExCommand};
-use crate::key::{KeyCode, KeyEvent};
+use crate::key::{keys_to_string, parse_key_sequence, KeyCode, KeyEvent};
 use crate::mode::Mode;
 use crate::registers::{RegisterContent, Registers};
 
@@ -39,6 +39,9 @@ pub enum EditorEffect {
     Save { path: Option<String>, quit: bool, force: bool },
     Quit { force: bool },
     EditFile(String),
+    Reload { force: bool },
+    /// Feed these keys back one at a time through `VimEngine::replay_key`.
+    PlayMacro { keys: Vec<KeyEvent>, count: usize },
     BufferNext,
     BufferPrev,
     BufferDelete { force: bool },
@@ -100,6 +103,8 @@ enum PrefixKey {
     ReplaceChar,
     SetMark,
     JumpMark { line_start: bool },
+    RecordMacro,
+    PlayMacro,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -124,6 +129,11 @@ impl Pending {
             && self.operator.is_none()
             && self.count2.is_none()
             && self.prefix.is_none()
+    }
+
+    /// The next key belongs to the command being typed, whatever it is.
+    fn expects_key(&self) -> bool {
+        self.prefix.is_some() || self.awaiting_register || self.operator.is_some()
     }
 
     fn effective_count(&self) -> usize {
@@ -191,6 +201,8 @@ impl Pending {
                 PrefixKey::SetMark => s.push('m'),
                 PrefixKey::JumpMark { line_start: true } => s.push('\''),
                 PrefixKey::JumpMark { line_start: false } => s.push('`'),
+                PrefixKey::RecordMacro => s.push('q'),
+                PrefixKey::PlayMacro => s.push('@'),
             }
         }
         s
@@ -261,6 +273,12 @@ pub struct VimEngine {
     replaying_repeat: bool,
     /// Last visual selection for `gv`
     last_visual: Option<(Mode, Selection)>,
+    /// Register and keys of the macro being recorded.
+    recording_macro: Option<(char, Vec<KeyEvent>)>,
+    /// The key being handled comes from a macro.
+    replaying_macro: bool,
+    last_macro: Option<char>,
+    failed: bool,
 }
 
 impl Default for VimEngine {
@@ -289,7 +307,16 @@ impl VimEngine {
             last_repeat: Vec::new(),
             replaying_repeat: false,
             last_visual: None,
+            recording_macro: None,
+            replaying_macro: false,
+            last_macro: None,
+            failed: false,
         }
+    }
+
+    /// Normal mode with no half-typed command, so the text may change under the user.
+    pub fn is_idle(&self) -> bool {
+        self.mode == Mode::Normal && self.pending.is_idle()
     }
 
     pub fn pending_display(&self) -> String {
@@ -407,7 +434,24 @@ impl VimEngine {
         None
     }
 
+    /// Handle a key typed by the user.
     pub fn handle_key(&mut self, doc: &mut Document, key: KeyEvent) -> Vec<EditorEffect> {
+        if let Some((_, keys)) = &mut self.recording_macro {
+            let in_command_mode = self.mode == Mode::Normal || self.mode.is_visual();
+            if key == KeyEvent::char('q') && in_command_mode && !self.pending.expects_key() {
+                self.pending.clear();
+                return self.finish_macro_recording();
+            }
+            // Completions arrive later; `record_replacement` records what was accepted.
+            if !(self.mode == Mode::Insert && key == KeyEvent::ctrl(' ')) {
+                keys.push(key);
+            }
+        }
+        self.process_key(doc, key)
+    }
+
+    fn process_key(&mut self, doc: &mut Document, key: KeyEvent) -> Vec<EditorEffect> {
+        self.failed = false;
         let mut effects = Vec::new();
         if self.mode == Mode::Normal && !self.replaying_repeat {
             if self.pending.is_idle() {
@@ -427,7 +471,124 @@ impl VimEngine {
                 self.handle_normal_or_visual(doc, key, &mut effects)
             }
         }
+        if let Some(e) = self.registers.take_error() {
+            effects.push(EditorEffect::StatusMessage(format!("Clipboard: {e}")));
+        }
         effects
+    }
+
+    /// Handle a key that comes from a macro rather than from the user.
+    pub fn replay_key(&mut self, doc: &mut Document, key: KeyEvent) -> Vec<EditorEffect> {
+        self.replaying_macro = true;
+        let effects = self.process_key(doc, key);
+        self.replaying_macro = false;
+        effects
+    }
+
+    /// Whether the latest key could not do what it asked for. This ends a running macro.
+    pub fn take_failed(&mut self) -> bool {
+        std::mem::take(&mut self.failed)
+    }
+
+    pub fn recording_register(&self) -> Option<char> {
+        self.recording_macro.as_ref().map(|(reg, _)| *reg)
+    }
+
+    fn finish_macro_recording(&mut self) -> Vec<EditorEffect> {
+        let Some((reg, keys)) = self.recording_macro.take() else {
+            return Vec::new();
+        };
+        self.registers.write_macro(reg, &keys_to_string(&keys));
+        vec![EditorEffect::StatusMessage(format!("Recorded @{reg}"))]
+    }
+
+    fn play_macro(&mut self, name: char, count: usize, effects: &mut Vec<EditorEffect>) {
+        let reg = if name == '@' { self.last_macro } else { Some(name) };
+        let Some(reg) = reg else {
+            self.fail(effects, "No macro was played yet".into());
+            return;
+        };
+        let text = self
+            .registers
+            .read(Some(reg))
+            .map(|c| c.values.join("\n"))
+            .unwrap_or_default();
+        if text.is_empty() {
+            self.fail(effects, format!("Register '{reg}' is empty"));
+            return;
+        }
+        self.last_macro = Some(reg);
+        effects.push(EditorEffect::PlayMacro {
+            keys: parse_key_sequence(&text),
+            count,
+        });
+    }
+
+    fn fail(&mut self, effects: &mut Vec<EditorEffect>, message: String) {
+        self.failed = true;
+        effects.push(EditorEffect::StatusMessage(message));
+    }
+
+    /// Record an edit the frontend made while typing (an accepted completion) as if the user
+    /// had deleted `deleted` characters and typed `inserted`.
+    pub fn record_replacement(&mut self, deleted: usize, inserted: &str) {
+        let backspace = KeyEvent::special(KeyCode::Backspace);
+        let keys = std::iter::repeat_n(backspace, deleted)
+            .chain(inserted.chars().map(KeyEvent::char));
+        if let Some((_, recorded)) = &mut self.recording_macro {
+            recorded.extend(keys.clone());
+        }
+        if self.is_recording && !self.replaying_repeat {
+            self.recording_repeat.extend(keys);
+        }
+    }
+
+    /// Insert text pasted into the terminal, never running it as commands.
+    pub fn handle_paste(&mut self, doc: &mut Document, text: &str) -> Vec<EditorEffect> {
+        // Terminals send line breaks as carriage returns.
+        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        let mut effects = Vec::new();
+        if text.is_empty() {
+            return effects;
+        }
+        let esc = KeyEvent::special(KeyCode::Esc);
+        match self.mode {
+            Mode::Insert => self.insert_literal(doc, &text),
+            Mode::Replace => {
+                for c in text.chars() {
+                    effects.extend(self.handle_key(doc, KeyEvent::char(c)));
+                }
+            }
+            Mode::Command | Mode::Search { .. } | Mode::MultiCursorRegex { .. } => {
+                for c in text.lines().next().unwrap_or("").chars() {
+                    effects.extend(self.handle_key(doc, KeyEvent::char(c)));
+                }
+            }
+            Mode::Normal => {
+                if !self.pending.is_idle() {
+                    effects.extend(self.handle_key(doc, esc));
+                }
+                effects.extend(self.handle_key(doc, KeyEvent::char('i')));
+                self.insert_literal(doc, &text);
+                effects.extend(self.handle_key(doc, esc));
+            }
+            Mode::Visual | Mode::VisualLine | Mode::VisualBlock => {
+                self.pending.clear();
+                for c in "\"_c".chars() {
+                    effects.extend(self.handle_key(doc, KeyEvent::char(c)));
+                }
+                self.insert_literal(doc, &text);
+                effects.extend(self.handle_key(doc, esc));
+            }
+        }
+        effects
+    }
+
+    /// Insert `text` at every cursor without auto-indent. It is recorded as plain characters,
+    /// so a repeat inserts exactly the same text.
+    fn insert_literal(&mut self, doc: &mut Document, text: &str) {
+        doc.commit(Transaction::insert(&doc.text, &doc.selection, text));
+        self.record_replacement(0, text);
     }
 
     fn begin_repeat_recording(&mut self) {
@@ -457,7 +618,7 @@ impl VimEngine {
         key: KeyEvent,
         effects: &mut Vec<EditorEffect>,
     ) {
-        if self.is_recording && !self.replaying_repeat {
+        if self.is_recording && !self.replaying_repeat && key != KeyEvent::ctrl(' ') {
             self.recording_repeat.push(key);
         }
 
@@ -731,13 +892,14 @@ impl VimEngine {
                     }
                     Ok(None) => {
                         self.mode = Mode::Normal;
-                        effects.push(EditorEffect::StatusMessage(format!(
-                            "No matches for /{pattern}/ inside selection"
-                        )));
+                        self.fail(
+                            effects,
+                            format!("No matches for /{pattern}/ inside selection"),
+                        );
                     }
                     Err(e) => {
                         self.mode = Mode::Normal;
-                        effects.push(EditorEffect::StatusMessage(format!("Invalid regex: {e}")));
+                        self.fail(effects, format!("Invalid regex: {e}"));
                     }
                 }
             }
@@ -763,6 +925,7 @@ impl VimEngine {
                 effects.push(EditorEffect::Save { path, quit: true, force })
             }
             ExCommand::Edit { path } => effects.push(EditorEffect::EditFile(path)),
+            ExCommand::Reload { force } => effects.push(EditorEffect::Reload { force }),
             ExCommand::BufferNext => effects.push(EditorEffect::BufferNext),
             ExCommand::BufferPrev => effects.push(EditorEffect::BufferPrev),
             ExCommand::BufferDelete { force } => {
@@ -787,6 +950,13 @@ impl VimEngine {
                         self.tabstop = n.clamp(1, 16);
                     }
                 }
+                if name == "clipboard" {
+                    match value.as_deref() {
+                        Some("unnamedplus" | "unnamed") => self.registers.unnamed_clipboard = true,
+                        Some("") => self.registers.unnamed_clipboard = false,
+                        _ => {}
+                    }
+                }
                 effects.push(EditorEffect::SetOption { name, value });
             }
             ExCommand::Theme(name) => effects.push(EditorEffect::SetTheme(name)),
@@ -794,7 +964,7 @@ impl VimEngine {
             ExCommand::Help => effects.push(EditorEffect::OpenHelp),
             ExCommand::Unknown(msg) => {
                 if !msg.is_empty() {
-                    effects.push(EditorEffect::StatusMessage(msg));
+                    self.fail(effects, msg);
                 }
             }
         }
@@ -812,7 +982,7 @@ impl VimEngine {
         let re = match Regex::new(pattern) {
             Ok(r) => r,
             Err(e) => {
-                effects.push(EditorEffect::StatusMessage(format!("Invalid regex: {e}")));
+                self.fail(effects, format!("Invalid regex: {e}"));
                 return;
             }
         };
@@ -854,9 +1024,7 @@ impl VimEngine {
         }
 
         if edits.is_empty() {
-            effects.push(EditorEffect::StatusMessage(format!(
-                "Pattern not found: {pattern}"
-            )));
+            self.fail(effects, format!("Pattern not found: {pattern}"));
         } else {
             let tx = Transaction::change(&doc.text, edits);
             doc.commit(tx);
@@ -873,6 +1041,7 @@ impl VimEngine {
         effects: &mut Vec<EditorEffect>,
     ) {
         if self.last_search.is_empty() {
+            self.failed = true;
             return;
         }
         let dir = if forward {
@@ -886,13 +1055,10 @@ impl VimEngine {
                 doc.selection = Selection::point(start);
             }
             Ok(None) => {
-                effects.push(EditorEffect::StatusMessage(format!(
-                    "Pattern not found: {}",
-                    self.last_search
-                )));
+                self.fail(effects, format!("Pattern not found: {}", self.last_search));
             }
             Err(e) => {
-                effects.push(EditorEffect::StatusMessage(format!("Invalid regex: {e}")));
+                self.fail(effects, format!("Invalid regex: {e}"));
             }
         }
     }
@@ -1304,6 +1470,8 @@ impl VimEngine {
                         },
                         effects,
                     );
+                } else {
+                    self.failed = true;
                 }
             }
             ',' => {
@@ -1534,11 +1702,23 @@ impl VimEngine {
                     let seq = self.last_repeat.clone();
                     self.replaying_repeat = true;
                     for k in seq {
-                        let sub = self.handle_key(doc, k);
+                        let sub = self.process_key(doc, k);
                         effects.extend(sub);
+                        if self.failed {
+                            // The rest was meant for Insert mode or a later step.
+                            break;
+                        }
                     }
                     self.replaying_repeat = false;
                 }
+            }
+
+            // Macros. A typed `q` that ends a recording never gets here.
+            'q' if self.pending.operator.is_none() && !self.replaying_macro => {
+                self.pending.prefix = Some(PrefixKey::RecordMacro);
+            }
+            '@' if self.pending.operator.is_none() => {
+                self.pending.prefix = Some(PrefixKey::PlayMacro);
             }
 
             // Command / Search prompts
@@ -1576,6 +1756,8 @@ impl VimEngine {
                     self.last_search_forward = c == '*';
                     self.search_highlight_active = true;
                     self.jump_search_match(doc, c == '*', effects);
+                } else {
+                    self.failed = true;
                 }
             }
             'K' => {
@@ -1584,6 +1766,7 @@ impl VimEngine {
             }
             _ => {
                 self.pending.clear();
+                self.failed = true;
             }
         }
     }
@@ -1760,6 +1943,19 @@ impl VimEngine {
                 effects.push(EditorEffect::StatusMessage(format!("Mark '{c}' set")));
                 self.pending.clear();
             }
+            PrefixKey::RecordMacro => {
+                self.pending.clear();
+                if c.is_ascii_alphanumeric() {
+                    self.recording_macro = Some((c, Vec::new()));
+                } else {
+                    self.failed = true;
+                }
+            }
+            PrefixKey::PlayMacro => {
+                let count = self.pending.effective_count();
+                self.pending.clear();
+                self.play_macro(c, count, effects);
+            }
             PrefixKey::JumpMark { line_start } => {
                 self.dispatch_motion(
                     doc,
@@ -1836,11 +2032,14 @@ impl VimEngine {
                 })
                 .collect();
             self.pending.clear();
-            if !ranges.is_empty() {
+            if ranges.is_empty() {
+                self.failed = true;
+            } else {
                 self.execute_repeatable_operator(doc, op, &ranges, false, reg, effects);
             }
         } else if self.mode.is_visual() {
             // Select text object for every cursor in Visual mode!
+            self.failed = true;
             let new_ranges: SmallVec<[Range; 1]> = doc
                 .selection
                 .iter()
@@ -1848,6 +2047,7 @@ impl VimEngine {
                     let pos = r.cursor(doc.text.slice(..));
                     if let Some((a, b)) = Self::resolve_text_object_at(doc, pos, obj_type, &target)
                     {
+                        self.failed = false;
                         Range::new(a, b)
                     } else {
                         r
@@ -1871,6 +2071,29 @@ impl VimEngine {
         let is_vertical = matches!(motion, MotionSpec::Down | MotionSpec::Up);
         if !is_vertical {
             self.goal_col = None;
+        }
+
+        if self.is_stuck(doc, &motion, count) {
+            // An operator still applies where the motion merely ran out of text (`dw` on the
+            // last word), but not where it had no target (`dj` on the last line, `dfx`).
+            let has_no_target = matches!(
+                motion,
+                MotionSpec::Down
+                    | MotionSpec::Up
+                    | MotionSpec::WordBackward { .. }
+                    | MotionSpec::PrevWordEnd { .. }
+                    | MotionSpec::FindChar { .. }
+                    | MotionSpec::MatchingBracket
+                    | MotionSpec::AstJump { .. }
+                    | MotionSpec::Mark { .. }
+            );
+            if self.pending.operator.is_none() {
+                self.failed = true;
+            } else if has_no_target {
+                self.failed = true;
+                self.pending.clear();
+                return;
+            }
         }
 
         if let Some(op) = self.pending.operator {
@@ -1988,6 +2211,36 @@ impl VimEngine {
             self.expand_selection_to_lines(doc);
         }
         self.pending.clear();
+    }
+
+    /// Whether `motion` has nowhere to go from any cursor.
+    fn is_stuck(&self, doc: &Document, motion: &MotionSpec, count: usize) -> bool {
+        let slice = doc.text.slice(..);
+        let line_of = |pos: usize| slice.char_to_line(pos.min(slice.len_chars()));
+        doc.selection.iter().all(|r| {
+            let pos = r.cursor(slice);
+            match motion {
+                MotionSpec::LineStart
+                | MotionSpec::FirstNonWhitespace
+                | MotionSpec::LineEnd
+                | MotionSpec::DocStart
+                | MotionSpec::DocEnd { .. } => false,
+                MotionSpec::Mark { name, .. } => !doc.marks.contains_key(name),
+                MotionSpec::MatchingBracket => {
+                    movement::find_matching_bracket(slice, pos).is_none()
+                }
+                MotionSpec::FindChar { ch, dir, till } => {
+                    movement::find_char_on_line(slice, pos, *ch, *dir, *till, count).is_none()
+                }
+                MotionSpec::Down | MotionSpec::Up => {
+                    line_of(self.apply_single_motion(doc, pos, motion, count)) == line_of(pos)
+                }
+                _ => {
+                    let target = self.apply_single_motion(doc, pos, motion, count);
+                    movement::clamp_normal_pos(slice, target) == pos
+                }
+            }
+        })
     }
 
     fn apply_single_motion(
@@ -2225,7 +2478,14 @@ impl VimEngine {
         let ranges: Vec<(usize, usize)> = doc
             .selection
             .iter()
-            .map(|r| (r.from(), r.to()))
+            .map(|r| {
+                // Like `cc`, changing whole lines leaves an empty line to type on.
+                let keep_newline = linewise
+                    && op == Operator::Change
+                    && r.to() > r.from()
+                    && doc.text.char(r.to() - 1) == '\n';
+                (r.from(), r.to() - usize::from(keep_newline))
+            })
             .collect();
         self.mode = Mode::Normal;
         self.visual_block_origin = None;
@@ -2534,7 +2794,7 @@ impl VimEngine {
     }
 
     fn paste(&mut self, doc: &mut Document, reg: Option<char>, after: bool) {
-        let Some(content) = self.registers.read(reg).cloned() else {
+        let Some(content) = self.registers.read(reg) else {
             return;
         };
         let slice = doc.text.slice(..);
@@ -2591,7 +2851,7 @@ impl VimEngine {
 
     fn paste_over_visual(&mut self, doc: &mut Document, _effects: &mut Vec<EditorEffect>) {
         let reg = self.pending.register;
-        let Some(content) = self.registers.read(reg).cloned() else {
+        let Some(content) = self.registers.read(reg) else {
             return;
         };
         let edits: Vec<_> = doc
@@ -2677,42 +2937,6 @@ fn vim_replacement_template(replacement: &str) -> String {
             },
             other => out.push(other),
         }
-    }
-    out
-}
-
-/// Helper for tests & scripting: feed a Vim key sequence like `"ci\"hello<Esc>"` or `"3dw"`.
-pub fn parse_key_sequence(seq: &str) -> Vec<KeyEvent> {
-    let mut out = Vec::new();
-    let chars: Vec<char> = seq.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == '<' {
-            if let Some(end) = chars[i + 1..].iter().position(|&c| c == '>') {
-                let tag: String = chars[i + 1..i + 1 + end].iter().collect();
-                let ev = match tag.as_str() {
-                    "Esc" => Some(KeyEvent::special(KeyCode::Esc)),
-                    "CR" | "Enter" => Some(KeyEvent::special(KeyCode::Enter)),
-                    "BS" | "Backspace" => Some(KeyEvent::special(KeyCode::Backspace)),
-                    "Tab" => Some(KeyEvent::special(KeyCode::Tab)),
-                    "Space" => Some(KeyEvent::char(' ')),
-                    t if t.starts_with("C-") && t.len() == 3 => {
-                        Some(KeyEvent::ctrl(t.chars().nth(2).unwrap()))
-                    }
-                    t if t.starts_with("A-") && t.len() == 3 => {
-                        Some(KeyEvent::alt(t.chars().nth(2).unwrap()))
-                    }
-                    _ => None,
-                };
-                if let Some(ev) = ev {
-                    out.push(ev);
-                    i += end + 2;
-                    continue;
-                }
-            }
-        }
-        out.push(KeyEvent::char(chars[i]));
-        i += 1;
     }
     out
 }
@@ -2943,5 +3167,308 @@ mod tests {
                 Err(_) => panic!("seed {seed} panicked on {text:?} after {typed:?}"),
             }
         }
+    }
+
+    #[derive(Default)]
+    struct FakeState {
+        text: Option<String>,
+        broken: bool,
+    }
+
+    /// Stands in for the system clipboard so tests never touch the real one.
+    #[derive(Default, Clone)]
+    struct FakeClipboard(std::rc::Rc<std::cell::RefCell<FakeState>>);
+
+    impl FakeClipboard {
+        fn text(&self) -> Option<String> {
+            self.0.borrow().text.clone()
+        }
+
+        fn copy_elsewhere(&self, text: &str) {
+            self.0.borrow_mut().text = Some(text.to_string());
+        }
+    }
+
+    impl crate::registers::Clipboard for FakeClipboard {
+        fn get(&mut self) -> Result<Option<String>, String> {
+            let state = self.0.borrow();
+            if state.broken { Err("no display".into()) } else { Ok(state.text.clone()) }
+        }
+
+        fn set(&mut self, text: &str) -> Result<(), String> {
+            let mut state = self.0.borrow_mut();
+            if state.broken {
+                return Err("no display".into());
+            }
+            state.text = Some(text.to_string());
+            Ok(())
+        }
+    }
+
+    fn with_clipboard(text: &str) -> (Document, VimEngine, FakeClipboard) {
+        let doc = Document::from_str(0, text, LanguageId::PlainText);
+        let mut vim = VimEngine::new();
+        let clip = FakeClipboard::default();
+        vim.registers.set_clipboard(Box::new(clip.clone()));
+        (doc, vim, clip)
+    }
+
+    #[test]
+    fn plus_and_star_share_the_system_clipboard() {
+        let (mut doc, mut vim, clip) = with_clipboard("한글 one\ntwo\n");
+        run(&mut vim, &mut doc, "\"+yy");
+        assert_eq!(clip.text().as_deref(), Some("한글 one\n"));
+        run(&mut vim, &mut doc, "j\"*p");
+        assert_eq!(doc.text.to_string(), "한글 one\ntwo\n한글 one\n");
+        run(&mut vim, &mut doc, "gg\"+yw");
+        assert_eq!(clip.text().as_deref(), Some("한글 "));
+    }
+
+    #[test]
+    fn text_copied_elsewhere_is_linewise_only_if_it_ends_a_line() {
+        let (mut doc, mut vim, clip) = with_clipboard("ab\n");
+        run(&mut vim, &mut doc, "\"+yy");
+        clip.copy_elsewhere("X");
+        run(&mut vim, &mut doc, "\"+p");
+        assert_eq!(doc.text.to_string(), "aXb\n");
+        clip.copy_elsewhere("L1\r\nL2\r\n");
+        run(&mut vim, &mut doc, "\"+p");
+        assert_eq!(doc.text.to_string(), "aXb\nL1\nL2\n");
+    }
+
+    #[test]
+    fn clipboard_keeps_one_value_per_cursor() {
+        let (mut doc, mut vim, clip) = with_clipboard("aa\nbb\n");
+        run(&mut vim, &mut doc, "<A-j>\"+yiw");
+        assert_eq!(clip.text().as_deref(), Some("aa\nbb"));
+        run(&mut vim, &mut doc, "\"+P");
+        assert_eq!(doc.text.to_string(), "aaaa\nbbbb\n");
+    }
+
+    #[test]
+    fn a_last_line_without_newline_is_copied_as_a_whole_line() {
+        let (mut doc, mut vim, clip) = with_clipboard("ab");
+        run(&mut vim, &mut doc, "\"+yy");
+        assert_eq!(clip.text().as_deref(), Some("ab\n"));
+        run(&mut vim, &mut doc, "\"+p");
+        assert_eq!(doc.text.to_string(), "ab\nab\n");
+    }
+
+    #[test]
+    fn a_clipboard_without_text_pastes_nothing() {
+        let (mut doc, mut vim, clip) = with_clipboard("ab\n");
+        run(&mut vim, &mut doc, "\"+yy");
+        clip.0.borrow_mut().text = None;
+        run(&mut vim, &mut doc, "\"+p");
+        assert_eq!(doc.text.to_string(), "ab\n");
+    }
+
+    #[test]
+    fn a_broken_clipboard_still_works_as_a_register_and_is_reported() {
+        let (mut doc, mut vim, clip) = with_clipboard("ab\n");
+        clip.0.borrow_mut().broken = true;
+        let effects = run(&mut vim, &mut doc, "\"+yy");
+        assert!(
+            matches!(effects.last(), Some(EditorEffect::StatusMessage(m)) if m.contains("no display")),
+            "{effects:?}"
+        );
+        run(&mut vim, &mut doc, "\"+p");
+        assert_eq!(doc.text.to_string(), "ab\nab\n");
+    }
+
+    #[test]
+    fn plain_yank_uses_the_clipboard_only_with_unnamedplus() {
+        let (mut doc, mut vim, clip) = with_clipboard("ab\ncd\n");
+        run(&mut vim, &mut doc, "yy");
+        assert_eq!(clip.text(), None);
+
+        run(&mut vim, &mut doc, ":set clipboard=unnamedplus<CR>yy");
+        assert_eq!(clip.text().as_deref(), Some("ab\n"));
+        clip.copy_elsewhere("new\n");
+        run(&mut vim, &mut doc, "p");
+        assert_eq!(doc.text.to_string(), "ab\nnew\ncd\n");
+        run(&mut vim, &mut doc, "gg\"_dd");
+        assert_eq!(clip.text().as_deref(), Some("new\n"), "black hole stays private");
+
+        run(&mut vim, &mut doc, ":set clipboard=<CR>dd");
+        assert_eq!(clip.text().as_deref(), Some("new\n"));
+    }
+
+    fn doc_with(text: &str) -> (Document, VimEngine) {
+        (
+            Document::from_str(0, text, LanguageId::PlainText),
+            VimEngine::new(),
+        )
+    }
+
+    #[test]
+    fn paste_in_insert_mode_is_literal() {
+        let (mut doc, mut vim) = doc_with("  x\n");
+        run(&mut vim, &mut doc, "A");
+        vim.handle_paste(&mut doc, "{\r    a\r\n\tb\n}");
+        assert_eq!(doc.text.to_string(), "  x{\n    a\n\tb\n}\n");
+        assert_eq!(vim.mode, Mode::Insert);
+        run(&mut vim, &mut doc, "!<Esc>u");
+        assert_eq!(doc.text.to_string(), "  x\n");
+    }
+
+    #[test]
+    fn paste_in_normal_mode_inserts_instead_of_running_commands() {
+        let (mut doc, mut vim) = doc_with("ab\ncd\n");
+        run(&mut vim, &mut doc, "l");
+        vim.handle_paste(&mut doc, "dd:q");
+        assert_eq!(doc.text.to_string(), "add:qb\ncd\n");
+        assert_eq!(vim.mode, Mode::Normal);
+        run(&mut vim, &mut doc, "u");
+        assert_eq!(doc.text.to_string(), "ab\ncd\n");
+    }
+
+    #[test]
+    fn paste_cancels_a_half_typed_command() {
+        let (mut doc, mut vim) = doc_with("ab cd\n");
+        run(&mut vim, &mut doc, "d");
+        vim.handle_paste(&mut doc, "w");
+        assert_eq!(doc.text.to_string(), "wab cd\n");
+    }
+
+    #[test]
+    fn paste_can_be_repeated_with_its_line_breaks() {
+        let (mut doc, mut vim) = doc_with("  x\n");
+        run(&mut vim, &mut doc, "$");
+        vim.handle_paste(&mut doc, "a\nb");
+        run(&mut vim, &mut doc, ".");
+        assert_eq!(doc.text.to_string(), "  a\na\nbbx\n");
+    }
+
+    #[test]
+    fn paste_over_a_selection_replaces_it_and_keeps_the_register() {
+        let (mut doc, mut vim) = doc_with("one two\nkept\n");
+        run(&mut vim, &mut doc, "jyygg");
+        run(&mut vim, &mut doc, "viw");
+        vim.handle_paste(&mut doc, "1");
+        assert_eq!(doc.text.to_string(), "1 two\nkept\n");
+        run(&mut vim, &mut doc, "p");
+        assert_eq!(doc.text.to_string(), "1 two\nkept\nkept\n");
+
+        let (mut doc, mut vim) = doc_with("a\nb\nc\n");
+        run(&mut vim, &mut doc, "V");
+        vim.handle_paste(&mut doc, "X");
+        assert_eq!(doc.text.to_string(), "X\nb\nc\n");
+    }
+
+    #[test]
+    fn paste_into_a_prompt_takes_one_line_and_does_not_run_it() {
+        let (mut doc, mut vim) = doc_with("a\n");
+        run(&mut vim, &mut doc, ":");
+        let effects = vim.handle_paste(&mut doc, "q!\nw\n");
+        assert_eq!(vim.prompt_buffer, "q!");
+        assert_eq!(vim.mode, Mode::Command);
+        assert!(effects.is_empty());
+    }
+
+    #[test]
+    fn changing_whole_visual_lines_keeps_the_line_break() {
+        let (mut doc, mut vim) = doc_with("a\nb\nc\n");
+        run(&mut vim, &mut doc, "VjcX<Esc>");
+        assert_eq!(doc.text.to_string(), "X\nc\n");
+        let (mut doc, mut vim) = doc_with("a\nb");
+        run(&mut vim, &mut doc, "jVcX<Esc>");
+        assert_eq!(doc.text.to_string(), "a\nX");
+    }
+
+    fn register_text(vim: &mut VimEngine, reg: char) -> Option<String> {
+        vim.registers.read(Some(reg)).map(|c| c.values.concat())
+    }
+
+    #[test]
+    fn a_macro_is_recorded_into_an_ordinary_register() {
+        let (mut doc, mut vim) = doc_with("one two three\n");
+        run(&mut vim, &mut doc, "qa");
+        assert_eq!(vim.recording_register(), Some('a'));
+        run(&mut vim, &mut doc, "dwq");
+        assert_eq!(vim.recording_register(), None);
+        assert_eq!(register_text(&mut vim, 'a').as_deref(), Some("dw"));
+        assert_eq!(register_text(&mut vim, '"').as_deref(), Some("one "), "`p` is unaffected");
+
+        run(&mut vim, &mut doc, "qAxq");
+        assert_eq!(register_text(&mut vim, 'a').as_deref(), Some("dwx"));
+        run(&mut vim, &mut doc, "\"aP");
+        assert_eq!(doc.text.to_string(), "dwxwo three\n");
+    }
+
+    #[test]
+    fn recording_keeps_what_was_typed() {
+        let (mut doc, mut vim) = doc_with("ab<q\nab<q\n");
+        run(&mut vim, &mut doc, "qaA<lt>q<Esc>q");
+        assert_eq!(register_text(&mut vim, 'a').as_deref(), Some("A<lt>q<Esc>"));
+        run(&mut vim, &mut doc, "0qb.fqq");
+        assert_eq!(register_text(&mut vim, 'b').as_deref(), Some(".fq"), "neither expanded nor cut");
+        run(&mut vim, &mut doc, "qci");
+        vim.handle_paste(&mut doc, "x\ny");
+        run(&mut vim, &mut doc, "<Esc>q");
+        assert_eq!(register_text(&mut vim, 'c').as_deref(), Some("ix<NL>y<Esc>"));
+        run(&mut vim, &mut doc, "qcq");
+        assert_eq!(register_text(&mut vim, 'c').as_deref(), Some(""), "`qcq` empties it");
+    }
+
+    #[test]
+    fn playing_hands_the_keys_to_the_frontend() {
+        let (mut doc, mut vim) = doc_with("one two\n");
+        let play = |keys: &str, count| {
+            vec![EditorEffect::PlayMacro { keys: parse_key_sequence(keys), count }]
+        };
+        run(&mut vim, &mut doc, "qaxq");
+        assert_eq!(run(&mut vim, &mut doc, "3@a"), play("x", 3));
+        assert_eq!(run(&mut vim, &mut doc, "@@"), play("x", 1));
+
+        // Text yanked from the buffer works too, with its line break as Enter.
+        let (mut doc, mut vim) = doc_with(":s/a/b/\n");
+        run(&mut vim, &mut doc, "\"byy");
+        assert_eq!(run(&mut vim, &mut doc, "@b"), play(":s/a/b/<CR>", 1));
+
+        let effects = run(&mut vim, &mut doc, "@z");
+        assert!(matches!(&effects[..], [EditorEffect::StatusMessage(_)]), "{effects:?}");
+        assert!(vim.take_failed());
+    }
+
+    #[test]
+    fn commands_that_get_nowhere_report_failure() {
+        let failed = |text: &str, keys: &str| {
+            let (mut doc, mut vim) = doc_with(text);
+            run(&mut vim, &mut doc, keys);
+            vim.take_failed()
+        };
+        let text = "ab (c\n\nlast one\n";
+        for keys in [
+            "Gj", "k", "h", "$l", "G$w", "G$e", "b", "fz", "tz", ";", "%", "'z", "/zzz<CR>", "Gdj",
+            "dk", "dfz", "d%", "ci\"", "vi\"", "G$vl", ":s/zz/y/<CR>", ":nosuch<CR>", "dz",
+        ] {
+            assert!(failed(text, keys), "{keys} should fail");
+        }
+        for keys in [
+            "j", "G", "gg", "0", "^", "G$", "jx", "jD", "fb", "tb", "G$x", "G$dw", "/last<CR>", "u",
+            "<Esc>", "dd", "ciw", "Gdk", "G$wfzggj",
+        ] {
+            assert!(!failed(text, keys), "{keys} should succeed");
+        }
+    }
+
+    #[test]
+    fn a_failed_vertical_motion_deletes_nothing() {
+        let (mut doc, mut vim) = doc_with("a\nb\n");
+        run(&mut vim, &mut doc, "Gdj");
+        assert_eq!(doc.text.to_string(), "a\nb\n");
+        run(&mut vim, &mut doc, "ggdk");
+        assert_eq!(doc.text.to_string(), "a\nb\n");
+        run(&mut vim, &mut doc, "dj");
+        assert_eq!(doc.text.to_string(), "");
+    }
+
+    #[test]
+    fn dot_repeat_stops_when_its_motion_fails() {
+        let (mut doc, mut vim) = doc_with("ab)\nword\n");
+        run(&mut vim, &mut doc, "ct)foo<Esc>j0.");
+        assert_eq!(doc.text.to_string(), "foo)\nword\n");
+        assert_eq!(vim.mode, Mode::Normal);
     }
 }

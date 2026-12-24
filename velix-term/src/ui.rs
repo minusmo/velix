@@ -3,7 +3,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
 use ratatui::Frame;
-use velix_core::{movement, search, DiagnosticSeverity, Document, HighlightSpan};
+use velix_core::{DiskStatus, movement, search, DiagnosticSeverity, Document, HighlightSpan};
 use velix_vim::Mode;
 
 use crate::app::{App, SplitAxis};
@@ -455,6 +455,31 @@ fn render_statusline(frame: &mut Frame, app: &App, area: Rect) {
         ));
     }
 
+    if let Some(reg) = app.vim.recording_register() {
+        left_spans.push(Span::styled(
+            format!(" recording @{reg} "),
+            Style::default()
+                .fg(app.theme.accent)
+                .bg(app.theme.status_bg)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+
+    let disk_label = match doc.disk_status() {
+        DiskStatus::Unchanged => None,
+        DiskStatus::Changed => Some(" [disk changed] "),
+        DiskStatus::Deleted => Some(" [deleted] "),
+    };
+    if let Some(label) = disk_label {
+        left_spans.push(Span::styled(
+            label,
+            Style::default()
+                .fg(app.theme.accent)
+                .bg(app.theme.status_bg)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+
     left_spans.push(Span::styled(
         format!(" [{}] ", doc.language.name()),
         Style::default()
@@ -768,6 +793,8 @@ fn render_help_modal(frame: &mut Frame, app: &App, area: Rect) {
         Line::from("  dd / cc / yy / D / C   Linewise & EOL shorthands; `.` dot-repeat; `u` / `<C-r>` undo tree"),
         Line::from("  v / V / <C-v>          Visual, Visual-Line, Visual-Block (multi-cursor block I/A)"),
         Line::from("  \"a..\"z / m<x> / '<x>   Multi-cursor registers & ChangeSet-tracked marks"),
+        Line::from("  \"+y / \"+p              System clipboard (:set clipboard=unnamedplus for plain y/p)"),
+        Line::from("  qa..q / @a / @@        Record / play / replay a macro (3@a; Ctrl-C interrupts)"),
         Line::from(""),
         Line::from(Span::styled("Helix Native Multi-Cursor & Tree-sitter Superpowers:", Style::default().fg(app.theme.syn_function).add_modifier(Modifier::BOLD))),
         Line::from("  <C-n>                  Add next occurrence of word/selection as a cursor"),
@@ -783,6 +810,7 @@ fn render_help_modal(frame: &mut Frame, app: &App, area: Rect) {
         Line::from("  <Space>s / d / k       Document Symbols / LSP Diagnostics / LSP Hover (`K`)"),
         Line::from("  gd / gr / ]d / [d      LSP Go to Definition / References / Next-Prev Diagnostic"),
         Line::from("  <C-w>v / s / h,j,k,l   Vertical/Horizontal splits & navigation"),
+        Line::from("  :w! / :e!              File changed on disk: overwrite it / load it"),
         Line::from("  :w :q :wq :e :%s/a/b/g :theme monochrome|catppuccin|tokyonight|gruvbox|helix"),
         Line::from(""),
         Line::from(Span::styled("Press Esc, q, or Enter to close.", Style::default().fg(app.theme.muted))),

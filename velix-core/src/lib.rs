@@ -7,7 +7,7 @@ pub mod syntax;
 pub mod textobject;
 pub mod transaction;
 
-pub use document::{Diagnostic, DiagnosticSeverity, Document, DocumentId};
+pub use document::{Diagnostic, DiagnosticSeverity, DiskStatus, Document, DocumentId};
 pub use history::History;
 pub use selection::{Direction, Range, Selection};
 pub use syntax::{AstObjectKind, DocumentSymbol, HighlightKind, HighlightSpan, LanguageId, Syntax};

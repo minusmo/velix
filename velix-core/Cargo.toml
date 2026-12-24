@@ -9,6 +9,7 @@ thiserror.workspace = true
 ropey.workspace = true
 smallvec.workspace = true
 regex.workspace = true
+similar.workspace = true
 serde.workspace = true
 tree-sitter.workspace = true
 tree-sitter-rust.workspace = true

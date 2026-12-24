@@ -4,6 +4,7 @@ pub enum ExCommand {
     Quit { force: bool },
     WriteQuit { path: Option<String>, force: bool },
     Edit { path: String },
+    Reload { force: bool },
     BufferNext,
     BufferPrev,
     BufferDelete { force: bool },
@@ -56,11 +57,13 @@ pub fn parse_ex_command(input: &str) -> ExCommand {
             path: arg.map(ToString::to_string),
             force: cmd.ends_with('!'),
         },
-        "e" | "edit" => match arg {
+        "e" | "edit" | "e!" | "edit!" => match arg {
             Some(p) => ExCommand::Edit {
                 path: p.to_string(),
             },
-            None => ExCommand::Unknown("Usage: :e <path>".to_string()),
+            None => ExCommand::Reload {
+                force: cmd.ends_with('!'),
+            },
         },
         "bn" | "bnext" => ExCommand::BufferNext,
         "bp" | "bprev" | "bprevious" => ExCommand::BufferPrev,

@@ -14,7 +14,7 @@
   - `[count][register][operator][count][motion | text-object]` 조합 문법 (`3dw`, `ci"`, `daf`, `"ayiw`, `2dd`, `>>`, `guap`, `gUiw`, `dt)`)
   - 모든 Vim 연산자가 현재 활성화된 **모든 다중 커서**에 동시에 단일 `Transaction`으로 실행
   - `Normal`, `Insert`, `Visual`, `VisualLine`, `VisualBlock`(블록 선택을 다중 커서로 매핑해 `I`/`A` 동시 입력 지원), `Replace`, `Command`, `Search`, `MultiCursorRegex` 모드
-  - `.`(Dot Repeat), 다중 커서 대응 레지스터(`""`, `"0`, `"a`-`"z`, `"_`), 마크(`m`/`'`/`` ` ``), Ex 명령(`:w`, `:q`, `:wq`, `:e`, `:%s/pat/rep/g`, `:set`, `:theme`, `:lsp`), Which-Key 힌트
+  - `.`(Dot Repeat), 다중 커서 대응 레지스터(`""`, `"0`, `"a`-`"z`, `"_`), 시스템 클립보드(`"+`, `"*`), 매크로(`q`/`@`), 마크(`m`/`'`/`` ` ``), Ex 명령(`:w`, `:q`, `:wq`, `:e`, `:%s/pat/rep/g`, `:set`, `:theme`, `:lsp`), Which-Key 힌트
 - **`velix-lsp`**: 설정 없는 내장 비동기 LSP 클라이언트
   - `tokio` 기반 stdio JSON-RPC 2.0 (`Content-Length` 프레이밍)
   - 언어별 서버 자동 탐지 (`rust-analyzer`, `pyright-langserver`/`pylsp`, `typescript-language-server`, `gopls`, `clangd`, `vscode-json-language-server`, `taplo`)
@@ -52,7 +52,10 @@ cargo run --release -- [파일경로...]
 | `v` / `V` / `<C-v>` | 문자 / 줄 / 블록 비주얼 모드 (블록에서 `I` / `A` 동시 입력) |
 | `u` / `<C-r>` / `.` | 그룹 Undo / Redo / Dot Repeat |
 | `/` / `?` / `n` / `N` / `*` / `#` | 정규식 검색 및 단어 검색 |
+| `"+y` / `"+p` | 시스템 클립보드로 복사 / 붙여넣기 (`:set clipboard=unnamedplus`이면 `y`/`p`도 사용) |
+| `qa` … `q` / `@a` / `@@` / `3@a` | 매크로 녹화 / 재생 / 마지막 매크로 재생 / 횟수 지정 (`qA`는 이어 쓰기, `<C-c>`로 중단) |
 | `:w`, `:q`, `:wq`, `:%s/a/b/g`, `:theme <name>` | Ex 명령 (다른 파일을 덮어쓸 때는 `:w!`) |
+| `:w!` / `:e!` | 디스크에서 바뀐 파일 덮어쓰기 / 다시 읽기 (수정하지 않은 버퍼는 자동으로 다시 읽음) |
 
 ### Helix 엔진 다중 커서 & Tree-sitter 기능
 | 키 | 동작 |

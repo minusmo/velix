@@ -1,14 +1,28 @@
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use crossterm::event::{KeyCode as CtKeyCode, KeyEvent as CtKeyEvent, KeyModifiers};
 use tokio::sync::mpsc;
-use velix_core::{movement, Assoc, Document, DocumentId, Range, Selection, Transaction};
+use velix_core::{
+    movement, Assoc, DiskStatus, Document, DocumentId, Range, Selection, Transaction,
+};
 use velix_lsp::{CompletionCandidate, LspEvent, LspManager};
 use velix_vim::{EditorEffect, KeyCode, KeyEvent, Mode, VimEngine, WindowDir};
 
 use crate::picker::{PickerItem, PickerState, PickerTarget};
 use crate::theme::Theme;
+
+/// How long a macro may run before the screen is redrawn and typed keys are looked at.
+const MACRO_SLICE: Duration = Duration::from_millis(30);
+
+/// Keys of a macro still to be played. Nested macros stack up on top of it.
+struct MacroFrame {
+    keys: Vec<KeyEvent>,
+    next: usize,
+    passes_left: usize,
+}
 
 #[derive(Debug, Clone)]
 pub struct EditorOptions {
@@ -66,6 +80,15 @@ pub struct App {
     pub help_popup: bool,
     pub status_message: String,
     pub should_quit: bool,
+    /// Buffers whose current disk content could not be loaded, so it is not retried.
+    unreadable: HashSet<DocumentId>,
+    macro_frames: Vec<MacroFrame>,
+    /// A macro was started and its undo step is still open.
+    macro_active: bool,
+    /// Document versions the language servers know about while a macro runs.
+    macro_synced: Vec<(DocumentId, i32)>,
+    /// Keys typed while a macro runs.
+    typeahead: VecDeque<CtKeyEvent>,
 }
 
 impl App {
@@ -91,6 +114,11 @@ impl App {
             help_popup: false,
             status_message: "Velix — Vim modal editing on a Helix engine (<Space>? for help)".into(),
             should_quit: false,
+            unreadable: HashSet::new(),
+            macro_frames: Vec::new(),
+            macro_active: false,
+            macro_synced: Vec::new(),
+            typeahead: VecDeque::new(),
         };
 
         if files.is_empty() {
@@ -160,7 +188,11 @@ impl App {
             return Ok(existing.id);
         }
         let id = self.alloc_doc_id();
-        let doc = Document::open(id, &abs)?;
+        let mut doc = Document::open(id, &abs)?;
+        if self.macro_active {
+            doc.begin_undo_block();
+            self.macro_synced.push((id, doc.version));
+        }
         let lang = doc.language;
         let version = doc.version;
         let text = doc.text.to_string();
@@ -193,12 +225,22 @@ impl App {
                 self.status_message = format!("Opened {}", path.display());
             }
             Err(e) => {
-                self.status_message = format!("Failed to open {}: {e}", path.display());
+                self.fail(format!("Failed to open {}: {e}", path.display()));
             }
         }
     }
 
     pub fn handle_crossterm_key(&mut self, ct_key: CtKeyEvent) {
+        if self.macro_running() {
+            let ctrl = ct_key.modifiers.contains(KeyModifiers::CONTROL);
+            if ctrl && ct_key.code == CtKeyCode::Char('c') {
+                self.interrupt_macro();
+            } else {
+                self.typeahead.push_back(ct_key);
+            }
+            return;
+        }
+
         // 1. Help popup consumes any Esc / q / Enter
         if self.help_popup {
             match ct_key.code {
@@ -235,45 +277,172 @@ impl App {
             return;
         };
 
-        let doc_id = self.active_doc_id();
         let prev_version = self.active_doc().version;
-        let effects = {
-            let doc = self
-                .documents
-                .iter_mut()
-                .find(|d| d.id == doc_id)
-                .expect("doc exists");
-            self.vim.handle_key(doc, key)
-        };
+        let doc_id = self.active_doc_id();
+        let effects = self.vim.handle_key(find_doc(&mut self.documents, doc_id), key);
+        self.sync_lsp_change(doc_id, prev_version);
+        self.finish_key(effects);
 
-        self.sync_lsp_change(prev_version);
+        if self.macro_running() {
+            self.step_macro();
+        }
+    }
 
+    /// Carry out what the engine asked for after a key or a paste.
+    fn finish_key(&mut self, effects: Vec<EditorEffect>) {
+        let failed = self.vim.take_failed();
         for eff in effects {
             self.apply_effect(eff);
         }
-
+        if failed {
+            self.macro_frames.clear();
+        }
         self.ensure_cursor_visible(self.active_pane);
     }
 
-    /// Send the active document to its language server if it changed since `prev_version`.
-    fn sync_lsp_change(&mut self, prev_version: i32) {
-        let (new_version, lang, path_opt, full_text) = {
-            let doc = self.active_doc();
-            (
-                doc.version,
-                doc.language,
-                doc.path.clone(),
-                if doc.version != prev_version {
-                    Some(doc.text.to_string())
-                } else {
-                    None
-                },
-            )
-        };
-        if let (Some(path), Some(text)) = (path_opt, full_text) {
-            if let Some(client) = self.lsp.get(lang) {
-                client.did_change(&path, new_version, &text);
+    /// Report a refused or failed command. It also ends a running macro, whose next keys
+    /// assume that the command worked.
+    fn fail(&mut self, message: impl Into<String>) {
+        self.status_message = message.into();
+        self.macro_frames.clear();
+    }
+
+    pub fn macro_running(&self) -> bool {
+        !self.macro_frames.is_empty()
+    }
+
+    fn start_macro(&mut self, keys: Vec<KeyEvent>, count: usize) {
+        if keys.is_empty() || count == 0 {
+            return;
+        }
+        if !self.macro_active {
+            self.macro_active = true;
+            self.macro_synced = self.documents.iter().map(|d| (d.id, d.version)).collect();
+            for doc in &mut self.documents {
+                doc.begin_undo_block();
             }
+        }
+        self.macro_frames.push(MacroFrame {
+            keys,
+            next: 0,
+            passes_left: count,
+        });
+    }
+
+    fn next_macro_key(&mut self) -> Option<KeyEvent> {
+        let frame = self.macro_frames.last_mut()?;
+        let key = frame.keys[frame.next];
+        frame.next += 1;
+        if frame.next == frame.keys.len() {
+            frame.next = 0;
+            frame.passes_left -= 1;
+            // Dropped before the key is played, so a macro ending in `@a` does not pile up.
+            if frame.passes_left == 0 {
+                self.macro_frames.pop();
+            }
+        }
+        Some(key)
+    }
+
+    /// Play the running macro for one time slice.
+    pub fn step_macro(&mut self) {
+        let deadline = Instant::now() + MACRO_SLICE;
+        while let Some(key) = self.next_macro_key() {
+            let doc_id = self.active_doc_id();
+            let effects = self.vim.replay_key(find_doc(&mut self.documents, doc_id), key);
+            // Servers get the edits in one go, but before they are asked about them.
+            if effects.iter().any(|e| {
+                !matches!(e, EditorEffect::StatusMessage(_) | EditorEffect::PlayMacro { .. })
+            }) {
+                self.sync_macro_edits();
+            }
+            self.finish_key(effects);
+            if self.should_quit || self.picker.is_some() || self.help_popup {
+                self.macro_frames.clear();
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+        }
+        if !self.macro_running() {
+            self.finish_macro();
+        }
+    }
+
+    fn sync_macro_edits(&mut self) {
+        let mut synced = std::mem::take(&mut self.macro_synced);
+        for (id, version) in &mut synced {
+            self.sync_lsp_change(*id, *version);
+            if let Some(doc) = self.doc_by_id(*id) {
+                *version = doc.version;
+            }
+        }
+        self.macro_synced = synced;
+    }
+
+    fn finish_macro(&mut self) {
+        self.sync_macro_edits();
+        self.macro_active = false;
+        for doc in &mut self.documents {
+            doc.end_undo_block();
+        }
+        while !self.macro_running() {
+            let Some(key) = self.typeahead.pop_front() else {
+                break;
+            };
+            self.handle_crossterm_key(key);
+        }
+    }
+
+    fn interrupt_macro(&mut self) {
+        self.macro_frames.clear();
+        self.typeahead.clear();
+        // Leaves Insert mode if the macro was in the middle of typing.
+        let doc_id = self.active_doc_id();
+        let effects = self
+            .vim
+            .replay_key(find_doc(&mut self.documents, doc_id), KeyEvent::ctrl('c'));
+        self.finish_key(effects);
+        self.finish_macro();
+        self.status_message = "Macro interrupted".into();
+    }
+
+    /// Text pasted into the terminal (bracketed paste).
+    pub fn handle_paste(&mut self, text: &str) {
+        if self.help_popup {
+            return;
+        }
+        if self.macro_running() {
+            self.status_message = "Paste ignored while a macro is running".into();
+            return;
+        }
+        if let Some(p) = self.picker.as_mut() {
+            p.query.extend(text.chars().take_while(|c| !matches!(c, '\r' | '\n')));
+            p.update_query();
+            return;
+        }
+        self.completion_popup = None;
+        self.hover_popup = None;
+
+        let doc_id = self.active_doc_id();
+        let prev_version = self.active_doc().version;
+        let effects = self
+            .vim
+            .handle_paste(find_doc(&mut self.documents, doc_id), text);
+        self.sync_lsp_change(doc_id, prev_version);
+        self.finish_key(effects);
+    }
+
+    /// Send a document to its language server if it changed since `prev_version`.
+    fn sync_lsp_change(&self, doc_id: DocumentId, prev_version: i32) {
+        let Some(doc) = self.doc_by_id(doc_id) else {
+            return;
+        };
+        if doc.version == prev_version {
+            return;
+        }
+        if let (Some(path), Some(client)) = (&doc.path, self.lsp.get(doc.language)) {
+            client.did_change(path, doc.version, &doc.text.to_string());
         }
     }
 
@@ -396,22 +565,25 @@ impl App {
                 if let Some(cand) = chosen {
                     let prev_version = self.active_doc().version;
                     let doc = self.active_doc_mut();
-                    // Replace the identifier typed so far, not just insert after it.
-                    let tx = Transaction::change_by_selection(&doc.text, &doc.selection, |r| {
-                        let end = r.head.min(doc.text.len_chars());
-                        let prefix = doc
-                            .text
-                            .chars_at(end)
+                    let text = doc.text.clone();
+                    let prefix_len = |r: Range| {
+                        text.chars_at(r.head.min(text.len_chars()))
                             .reversed()
                             .take_while(|c| c.is_alphanumeric() || *c == '_')
-                            .count();
-                        (end - prefix, end, Some(cand.insert_text.clone()))
+                            .count()
+                    };
+                    let typed = prefix_len(doc.selection.primary());
+                    // Replace the identifier typed so far, not just insert after it.
+                    let tx = Transaction::change_by_selection(&doc.text, &doc.selection, |r| {
+                        let end = r.head.min(text.len_chars());
+                        (end - prefix_len(r), end, Some(cand.insert_text.clone()))
                     });
                     let cursors = doc.selection.clone().transform(|r| {
                         Range::point(tx.changes.map_pos(r.head, Assoc::After))
                     });
                     doc.commit(tx.with_selection(cursors));
-                    self.sync_lsp_change(prev_version);
+                    self.vim.record_replacement(typed, &cand.insert_text);
+                    self.sync_lsp_change(self.active_doc_id(), prev_version);
                 }
                 true
             }
@@ -483,11 +655,19 @@ impl App {
                         self.root_dir.join(pb)
                     }
                 });
-                if let Some(target) = path_override.as_deref() {
-                    let is_own_path = self.active_doc().path.as_deref() == Some(target);
-                    if !force && !is_own_path && target.exists() {
-                        self.status_message =
-                            format!("{} exists (use :w! to overwrite)", target.display());
+                let other_path = path_override
+                    .as_deref()
+                    .filter(|&target| self.active_doc().path.as_deref() != Some(target));
+                if !force {
+                    if let Some(target) = other_path {
+                        if target.exists() {
+                            let message =
+                                format!("{} exists (use :w! to overwrite)", target.display());
+                            self.fail(message);
+                            return;
+                        }
+                    } else if self.active_doc_mut().check_disk() == DiskStatus::Changed {
+                        self.fail(conflict_message(self.active_doc()));
                         return;
                     }
                 }
@@ -503,24 +683,22 @@ impl App {
                         if quit {
                             match self.documents.iter().find(|d| d.is_modified()) {
                                 Some(unsaved) => {
-                                    self.status_message = format!(
+                                    let message = format!(
                                         "Written, but {} has unsaved changes (:bn then :w, or :q! to discard)",
                                         unsaved.display_name()
                                     );
+                                    self.fail(message);
                                 }
                                 None => self.should_quit = true,
                             }
                         }
                     }
-                    Err(e) => {
-                        self.status_message = format!("Save error: {e}");
-                    }
+                    Err(e) => self.fail(format!("Save error: {e}")),
                 }
             }
             EditorEffect::Quit { force } => {
                 if !force && self.documents.iter().any(|d| d.is_modified()) {
-                    self.status_message =
-                        "Unsaved changes exist! Use :w to save or :q! to force quit.".into();
+                    self.fail("Unsaved changes exist! Use :w to save or :q! to force quit.");
                 } else {
                     self.should_quit = true;
                 }
@@ -528,16 +706,24 @@ impl App {
             EditorEffect::EditFile(p) => {
                 self.open_in_active_pane(Path::new(&p), None, None);
             }
+            EditorEffect::Reload { force } => {
+                if !force && self.active_doc().is_modified() {
+                    self.fail("Buffer has unsaved changes (use :e! to discard them)");
+                } else {
+                    self.reload_doc(self.active_doc_id());
+                }
+            }
+            EditorEffect::PlayMacro { keys, count } => self.start_macro(keys, count),
             EditorEffect::BufferNext => self.cycle_buffer(1),
             EditorEffect::BufferPrev => self.cycle_buffer(-1),
             EditorEffect::BufferDelete { force } => {
                 if self.documents.len() <= 1 {
-                    self.status_message = "Cannot close the last buffer (use :q)".into();
+                    self.fail("Cannot close the last buffer (use :q)");
                     return;
                 }
                 let id = self.active_doc_id();
                 if !force && self.active_doc().is_modified() {
-                    self.status_message = "Buffer has unsaved changes (use :bd! to force)".into();
+                    self.fail("Buffer has unsaved changes (use :bd! to force)");
                     return;
                 }
                 self.documents.retain(|d| d.id != id);
@@ -603,6 +789,15 @@ impl App {
                 "norelativenumber" | "nornu" => self.options.relativenumber = false,
                 "diagnostics" => self.options.inline_diagnostics = true,
                 "nodiagnostics" => self.options.inline_diagnostics = false,
+                "clipboard" => {
+                    self.status_message = match value.as_deref() {
+                        None | Some("unnamedplus" | "unnamed" | "") => format!(
+                            "clipboard={}",
+                            if self.vim.registers.unnamed_clipboard { "unnamedplus" } else { "" }
+                        ),
+                        Some(v) => format!("Unknown clipboard value '{v}' (use unnamedplus)"),
+                    };
+                }
                 "tabstop" | "ts" => {
                     self.status_message = format!("tabstop={}", self.vim.tabstop);
                 }
@@ -856,6 +1051,75 @@ impl App {
         }
     }
 
+    /// Notice files that other programs changed. Returns whether anything visible changed.
+    pub fn poll_disk(&mut self) -> bool {
+        let may_reload = self.vim.is_idle() && !self.macro_running();
+        let mut visible = false;
+        let ids: Vec<DocumentId> = self.documents.iter().map(|d| d.id).collect();
+        for id in ids {
+            let Some(doc) = self.doc_by_id_mut(id) else {
+                continue;
+            };
+            let was_settled = doc.disk_settled();
+            let status = doc.check_disk();
+            if !doc.disk_settled() {
+                continue;
+            }
+            let just_settled = !was_settled;
+            if just_settled {
+                self.unreadable.remove(&id);
+            }
+            let doc = self.doc_by_id(id).expect("doc exists");
+            match status {
+                DiskStatus::Changed if !doc.is_modified() => {
+                    if may_reload && !self.unreadable.contains(&id) {
+                        self.reload_doc(id);
+                        visible = true;
+                    }
+                }
+                DiskStatus::Changed if just_settled => {
+                    self.status_message = conflict_message(doc);
+                    visible = true;
+                }
+                DiskStatus::Deleted if just_settled => {
+                    self.status_message = format!(
+                        "{} was deleted on disk (:w writes it again)",
+                        doc.display_name()
+                    );
+                    visible = true;
+                }
+                _ => {}
+            }
+        }
+        visible
+    }
+
+    fn reload_doc(&mut self, id: DocumentId) {
+        let Some(doc) = self.doc_by_id_mut(id) else {
+            return;
+        };
+        let name = doc.display_name();
+        let prev_version = doc.version;
+        match doc.reload() {
+            Ok(_) => {
+                self.unreadable.remove(&id);
+                self.status_message = format!("Reloaded {name}");
+                if !self.macro_active {
+                    self.sync_lsp_change(id, prev_version);
+                }
+                for pane in 0..self.panes.len() {
+                    if self.panes[pane].doc_id == id {
+                        self.ensure_cursor_visible(pane);
+                    }
+                }
+            }
+            Err(e) => {
+                self.unreadable.insert(id);
+                self.fail(format!("Cannot reload {name}: {e}"));
+            }
+        }
+    }
+
     pub fn handle_lsp_event(&mut self, ev: LspEvent) {
         match ev {
             LspEvent::Initialized {
@@ -932,6 +1196,21 @@ impl App {
     }
 }
 
+/// Like `App::doc_by_id_mut`, but leaves the rest of `App` free to borrow.
+fn find_doc(documents: &mut [Document], id: DocumentId) -> &mut Document {
+    documents
+        .iter_mut()
+        .find(|d| d.id == id)
+        .expect("document must exist")
+}
+
+fn conflict_message(doc: &Document) -> String {
+    format!(
+        "{} changed on disk (:w! to overwrite, :e! to load it)",
+        doc.display_name()
+    )
+}
+
 fn translate_key(ct: CtKeyEvent) -> Option<KeyEvent> {
     let ctrl = ct.modifiers.contains(KeyModifiers::CONTROL);
     let alt = ct.modifiers.contains(KeyModifiers::ALT);
@@ -985,15 +1264,43 @@ mod tests {
             Self { dir, app }
         }
 
+        fn key(&mut self, c: char) {
+            let code = match c {
+                '\n' => CtKeyCode::Enter,
+                '\x1b' => CtKeyCode::Esc,
+                c => CtKeyCode::Char(c),
+            };
+            self.app
+                .handle_crossterm_key(CtKeyEvent::new(code, KeyModifiers::NONE));
+        }
+
+        fn set_macro(&mut self, reg: char, text: &str) {
+            let content = velix_vim::RegisterContent::single(text.into(), false);
+            self.app.vim.registers.write(Some(reg), content, false);
+        }
+
+        /// Type keys, letting every macro they start run to its end.
         fn keys(&mut self, seq: &str) {
             for c in seq.chars() {
-                let code = match c {
-                    '\n' => CtKeyCode::Enter,
-                    c => CtKeyCode::Char(c),
-                };
-                self.app
-                    .handle_crossterm_key(CtKeyEvent::new(code, KeyModifiers::NONE));
+                self.key(c);
+                while self.app.macro_running() {
+                    self.app.step_macro();
+                }
             }
+        }
+
+        fn write(&self, file: &str, content: &str) {
+            fs::write(self.dir.join(file), content).unwrap();
+        }
+
+        /// Poll until a change on disk counts as settled.
+        fn settle(&mut self) {
+            self.app.poll_disk();
+            self.app.poll_disk();
+        }
+
+        fn text(&self) -> String {
+            self.app.active_doc().text.to_string()
         }
 
         fn read(&self, file: &str) -> String {
@@ -1058,6 +1365,129 @@ mod tests {
         });
         f.keys("\n");
         assert_eq!(f.app.active_doc().text.to_string(), "fmt.Println\n");
+    }
+
+    #[test]
+    fn untouched_buffer_follows_the_disk_once_the_file_settles() {
+        let mut f = Fixture::new("reload", &[("a.txt", "one\ntwo\n")]);
+        f.keys("j");
+        f.write("a.txt", "zero\none\ntwo\n");
+        f.app.poll_disk();
+        assert_eq!(f.text(), "one\ntwo\n", "may still be halfway through a write");
+        assert!(f.app.poll_disk(), "a reload must redraw");
+        assert_eq!(f.text(), "zero\none\ntwo\n");
+        assert!(f.app.status_message.contains("Reloaded a.txt"), "{}", f.app.status_message);
+        assert!(!f.app.poll_disk(), "nothing left to show");
+
+        f.keys("x");
+        assert_eq!(f.text(), "zero\none\nwo\n", "cursor stayed on its line");
+        f.keys("uu");
+        assert_eq!(f.text(), "one\ntwo\n");
+    }
+
+    #[test]
+    fn background_buffers_are_reloaded_too() {
+        let mut f = Fixture::new("reload-bg", &[("a.txt", "a\n"), ("b.txt", "b\n")]);
+        f.write("b.txt", "new b\n");
+        f.settle();
+        f.keys(":bn\n");
+        assert_eq!(f.text(), "new b\n");
+    }
+
+    #[test]
+    fn edited_buffer_is_kept_and_write_is_refused_until_forced() {
+        let mut f = Fixture::new("conflict", &[("a.txt", "mine\n")]);
+        f.keys("x");
+        f.write("a.txt", "theirs, longer\n");
+        f.settle();
+        assert_eq!(f.text(), "ine\n");
+        assert!(f.app.status_message.contains("changed on disk"), "{}", f.app.status_message);
+
+        for cmd in [":w\n", ":wq\n"] {
+            f.app.status_message.clear();
+            f.keys(cmd);
+            assert_eq!(f.read("a.txt"), "theirs, longer\n");
+            assert!(!f.app.should_quit);
+            assert!(f.app.status_message.contains(":w!"), "{}", f.app.status_message);
+            assert!(f.app.status_message.contains(":e!"), "{}", f.app.status_message);
+        }
+
+        f.keys(":w!\n");
+        assert_eq!(f.read("a.txt"), "ine\n");
+        f.keys("x:w\n");
+        assert_eq!(f.read("a.txt"), "ne\n", "back in sync, so no force needed");
+    }
+
+    #[test]
+    fn write_notices_a_change_that_was_not_polled_yet() {
+        let mut f = Fixture::new("conflict-fast", &[("a.txt", "mine\n")]);
+        f.keys("x");
+        f.write("a.txt", "theirs, longer\n");
+        f.keys(":w\n");
+        assert_eq!(f.read("a.txt"), "theirs, longer\n");
+    }
+
+    #[test]
+    fn edit_bang_takes_the_disk_version_and_can_be_undone() {
+        let mut f = Fixture::new("edit-bang", &[("a.txt", "mine\n")]);
+        f.keys("x");
+        f.write("a.txt", "theirs\n");
+
+        f.keys(":e\n");
+        assert_eq!(f.text(), "ine\n");
+        assert!(f.app.status_message.contains(":e!"), "{}", f.app.status_message);
+
+        f.keys(":e!\n");
+        assert_eq!(f.text(), "theirs\n");
+        assert!(!f.app.active_doc().is_modified());
+        f.keys("u");
+        assert_eq!(f.text(), "ine\n");
+    }
+
+    #[test]
+    fn reload_waits_until_typing_is_over() {
+        let mut f = Fixture::new("reload-insert", &[("a.txt", "old\n")]);
+        f.write("a.txt", "new text\n");
+        f.keys("i");
+        f.settle();
+        assert_eq!(f.text(), "old\n");
+        f.app.handle_crossterm_key(CtKeyEvent::new(CtKeyCode::Esc, KeyModifiers::NONE));
+        f.settle();
+        assert_eq!(f.text(), "new text\n");
+    }
+
+    #[test]
+    fn unreadable_disk_content_keeps_the_buffer_and_is_reported_once() {
+        let mut f = Fixture::new("reload-binary", &[("a.txt", "text\n")]);
+        fs::write(f.dir.join("a.txt"), [0xff, 0xfe, 0x00]).unwrap();
+        f.settle();
+        assert_eq!(f.text(), "text\n");
+        assert!(f.app.status_message.contains("a.txt"), "{}", f.app.status_message);
+        f.app.status_message.clear();
+        assert!(!f.app.poll_disk());
+        assert_eq!(f.app.status_message, "");
+    }
+
+    #[test]
+    fn terminal_paste_goes_to_the_buffer_or_the_open_picker() {
+        let mut f = Fixture::new("paste", &[("a.txt", "x\n")]);
+        f.app.handle_paste("dd\r");
+        assert_eq!(f.text(), "dd\nx\n");
+        f.keys(" f");
+        f.app.handle_paste("a.tx\n");
+        assert_eq!(f.app.picker.as_ref().unwrap().query, "a.tx");
+        assert_eq!(f.text(), "dd\nx\n");
+    }
+
+    #[test]
+    fn deleted_file_keeps_the_buffer_and_write_brings_it_back() {
+        let mut f = Fixture::new("deleted", &[("a.txt", "text\n")]);
+        fs::remove_file(f.dir.join("a.txt")).unwrap();
+        f.settle();
+        assert_eq!(f.text(), "text\n");
+        assert!(f.app.status_message.contains("deleted"), "{}", f.app.status_message);
+        f.keys(":w\n");
+        assert_eq!(f.read("a.txt"), "text\n");
     }
 
     #[test]
@@ -1137,5 +1567,136 @@ mod tests {
         let r = f.app.active_doc().selection.primary();
         assert_eq!(r.anchor, 0);
         assert!(r.to() > r.from());
+    }
+
+    const LINES: &str = "1\n2\n3\n4\n5\n6\n";
+
+    #[test]
+    fn macros_replay_with_counts_and_undo_as_one_step() {
+        let mut f = Fixture::new("macro", &[("a.txt", LINES)]);
+        f.keys("qaA;\x1bjq");
+        f.keys("3@a");
+        assert_eq!(f.text(), "1;\n2;\n3;\n4;\n5\n6\n");
+        f.keys("u");
+        assert_eq!(f.text(), "1;\n2\n3\n4\n5\n6\n");
+        f.keys("jj@@");
+        assert_eq!(f.text().matches(';').count(), 2);
+        f.keys("x");
+        f.keys("u");
+        assert_eq!(f.text().matches(';').count(), 2, "later edits are separate steps");
+    }
+
+    #[test]
+    fn a_macro_stops_at_the_end_of_the_file() {
+        let mut f = Fixture::new("macro-end", &[("a.txt", LINES)]);
+        f.keys("qaA;\x1bjq100@a");
+        assert_eq!(f.text(), "1;\n2;\n3;\n4;\n5;\n6;\n");
+    }
+
+    #[test]
+    fn a_macro_can_call_itself() {
+        let mut f = Fixture::new("macro-rec", &[("a.txt", LINES)]);
+        f.keys("qaqqaA;\x1bj@aq@a");
+        assert_eq!(f.text(), "1;\n2;\n3;\n4;\n5;\n6;\n");
+    }
+
+    #[test]
+    fn a_macro_continues_after_a_nested_one() {
+        let mut f = Fixture::new("macro-nest", &[("a.txt", "abcdef\n")]);
+        f.set_macro('b', "x");
+        f.set_macro('a', "2@blx");
+        f.keys("@a");
+        assert_eq!(f.text(), "cef\n");
+    }
+
+    #[test]
+    fn a_macro_can_edit_several_buffers() {
+        let mut f = Fixture::new("macro-bn", &[("a.txt", "aaa\n"), ("b.txt", "bbb\n")]);
+        f.set_macro('a', "x:bn<CR>");
+        f.keys("3@a");
+        assert_eq!(f.text(), "bb\n");
+        f.keys(":bn\n");
+        assert_eq!(f.text(), "a\n");
+    }
+
+    #[test]
+    fn a_file_opened_by_a_macro_is_undone_with_it() {
+        let mut f = Fixture::new("macro-open", &[("a.txt", "aaa\n")]);
+        f.write("new.txt", "bbb\n");
+        f.set_macro('a', ":e new.txt<CR>xx");
+        f.keys("@a");
+        assert_eq!(f.text(), "b\n");
+        let (id, version) = *f.app.macro_synced.last().unwrap();
+        assert_eq!((id, version), (f.app.active_doc_id(), f.app.active_doc().version));
+        f.keys("u");
+        assert_eq!(f.text(), "bbb\n");
+    }
+
+    #[test]
+    fn a_refused_command_stops_the_macro() {
+        let mut f = Fixture::new("macro-refused", &[("a.txt", "mine\n")]);
+        f.keys("x");
+        f.write("a.txt", "theirs, longer\n");
+        f.set_macro('a', ":w<CR>dd");
+        f.keys("@a");
+        assert_eq!(f.text(), "ine\n");
+        assert_eq!(f.read("a.txt"), "theirs, longer\n");
+    }
+
+    #[test]
+    fn a_macro_stops_at_a_picker_instead_of_typing_into_the_buffer() {
+        let mut f = Fixture::new("macro-picker", &[("a.txt", "abc\n")]);
+        f.set_macro('a', " fdd");
+        f.keys("@a");
+        assert!(f.app.picker.is_some());
+        assert_eq!(f.text(), "abc\n");
+        f.keys("\x1bx");
+        assert_eq!(f.text(), "bc\n");
+    }
+
+    #[test]
+    fn an_endless_macro_can_be_interrupted_and_undone() {
+        let mut f = Fixture::new("macro-endless", &[("a.txt", "abc\n")]);
+        f.set_macro('a', "ix<Esc>@a");
+        f.key('@');
+        f.key('a');
+        assert!(f.app.macro_running());
+        f.app.step_macro();
+        assert!(f.app.macro_running());
+        f.app
+            .handle_crossterm_key(CtKeyEvent::new(CtKeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(!f.app.macro_running());
+        assert_eq!(f.app.mode(), Mode::Normal);
+        assert_ne!(f.text(), "abc\n");
+        f.keys("u");
+        assert_eq!(f.text(), "abc\n");
+    }
+
+    #[test]
+    fn keys_typed_during_a_macro_wait_for_it() {
+        let mut f = Fixture::new("macro-typeahead", &[("a.txt", "abc\n")]);
+        f.set_macro('a', "ix<Esc>");
+        for c in "20000@a".chars() {
+            f.key(c);
+        }
+        assert!(f.app.macro_running(), "needs to outlast one slice");
+        f.keys("dd");
+        assert_eq!(f.text(), "");
+    }
+
+    #[test]
+    fn an_accepted_completion_is_recorded_as_its_result() {
+        let mut f = Fixture::new("macro-completion", &[("a.txt", "a.Prin\nb.Prin\nc.Prin\n")]);
+        f.keys("qaA");
+        f.app.completion_popup = Some(CompletionPopup {
+            items: vec![CompletionCandidate {
+                label: "Println".into(),
+                detail: None,
+                insert_text: "Println".into(),
+            }],
+            selected: 0,
+        });
+        f.keys("\n\x1bqj@aj.");
+        assert_eq!(f.text(), "a.Println\nb.Println\nc.Println\n");
     }
 }

@@ -25,6 +25,8 @@ pub struct History {
     current: usize,
     next_group_id: u64,
     active_group: Option<u64>,
+    /// An enclosing group (a macro) that stays open while inner groups come and go.
+    block: Option<u64>,
 }
 
 impl Default for History {
@@ -48,6 +50,7 @@ impl History {
             current: 0,
             next_group_id: 1,
             active_group: None,
+            block: None,
         }
     }
 
@@ -65,10 +68,25 @@ impl History {
 
     pub fn begin_group(&mut self) {
         if self.active_group.is_none() {
-            let id = self.next_group_id;
-            self.next_group_id += 1;
-            self.active_group = Some(id);
+            self.active_group = Some(self.new_group_id());
         }
+    }
+
+    fn new_group_id(&mut self) -> u64 {
+        let id = self.next_group_id;
+        self.next_group_id += 1;
+        id
+    }
+
+    /// Make everything until `end_block` a single undo step, including whole groups.
+    pub fn begin_block(&mut self) {
+        if self.block.is_none() {
+            self.block = Some(self.new_group_id());
+        }
+    }
+
+    pub fn end_block(&mut self) {
+        self.block = None;
     }
 
     pub fn end_group(&mut self) {
@@ -94,7 +112,7 @@ impl History {
             last_child: None,
             transaction,
             inversion,
-            group_id: self.active_group,
+            group_id: self.block.or(self.active_group),
             timestamp: Instant::now(),
         });
         self.current = new_id;

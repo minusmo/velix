@@ -1,14 +1,18 @@
 mod app;
+mod clipboard;
 mod picker;
 mod theme;
 mod ui;
 
 use std::io;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use anyhow::Result;
 use crossterm::cursor::{Hide, SetCursorStyle, Show};
-use crossterm::event::{Event, EventStream, KeyEventKind};
+use crossterm::event::{
+    DisableBracketedPaste, EnableBracketedPaste, Event, EventStream, KeyEventKind,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
@@ -17,10 +21,15 @@ use futures::StreamExt;
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 use tokio::sync::mpsc;
+use tokio::time::MissedTickBehavior;
 use velix_lsp::LspEvent;
 use velix_vim::Mode;
 
 use crate::app::App;
+use crate::clipboard::SystemClipboard;
+
+/// How often open files are checked for changes made by other programs.
+const DISK_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 fn print_help() {
     println!(
@@ -57,18 +66,27 @@ async fn main() -> Result<()> {
     let root_dir = std::env::current_dir()?;
     let (lsp_tx, mut lsp_rx) = mpsc::unbounded_channel::<LspEvent>();
     let mut app = App::new(root_dir, &files, lsp_tx)?;
+    app.vim
+        .registers
+        .set_clipboard(Box::new(SystemClipboard::default()));
 
     // Ensure terminal is ALWAYS restored even on panic
     let orig_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let _ = disable_raw_mode();
-        let _ = execute!(io::stdout(), LeaveAlternateScreen, SetCursorStyle::DefaultUserShape, Show);
+        let _ = execute!(
+            io::stdout(),
+            DisableBracketedPaste,
+            LeaveAlternateScreen,
+            SetCursorStyle::DefaultUserShape,
+            Show
+        );
         orig_hook(info);
     }));
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, Hide)?;
+    execute!(stdout, EnterAlternateScreen, EnableBracketedPaste, Hide)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
@@ -77,6 +95,7 @@ async fn main() -> Result<()> {
     disable_raw_mode()?;
     execute!(
         terminal.backend_mut(),
+        DisableBracketedPaste,
         LeaveAlternateScreen,
         SetCursorStyle::DefaultUserShape,
         Show
@@ -93,6 +112,9 @@ async fn run_event_loop(
 ) -> Result<()> {
     let mut events = EventStream::new();
     let mut last_mode = app.mode();
+    let mut disk_poll = tokio::time::interval(DISK_POLL_INTERVAL);
+    disk_poll.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut redraw = true;
 
     loop {
         if app.mode() != last_mode {
@@ -105,18 +127,24 @@ async fn run_event_loop(
             let _ = execute!(terminal.backend_mut(), style);
         }
 
-        terminal.draw(|frame| ui::draw(frame, app))?;
+        if redraw {
+            terminal.draw(|frame| ui::draw(frame, app))?;
+        }
+        redraw = true;
 
         if app.should_quit {
             break;
         }
 
         tokio::select! {
+            // In order, so that Ctrl-C reaches a macro that never ends.
+            biased;
             maybe_ev = events.next() => {
                 match maybe_ev {
                     Some(Ok(Event::Key(key))) if key.kind != KeyEventKind::Release => {
                         app.handle_crossterm_key(key);
                     }
+                    Some(Ok(Event::Paste(text))) => app.handle_paste(&text),
                     Some(Ok(Event::Resize(_, _))) => {}
                     Some(Err(_)) | None => break,
                     _ => {}
@@ -127,6 +155,10 @@ async fn run_event_loop(
                     app.handle_lsp_event(ev);
                 }
             }
+            _ = disk_poll.tick() => {
+                redraw = app.poll_disk();
+            }
+            _ = std::future::ready(()), if app.macro_running() => app.step_macro(),
         }
     }
     Ok(())

@@ -4,8 +4,8 @@ pub mod key;
 pub mod mode;
 pub mod registers;
 
-pub use engine::{parse_key_sequence, EditorEffect, Operator, VimEngine, WindowDir};
+pub use engine::{EditorEffect, Operator, VimEngine, WindowDir};
 pub use ex::{parse_ex_command, ExCommand};
-pub use key::{KeyCode, KeyEvent};
+pub use key::{keys_to_string, parse_key_sequence, KeyCode, KeyEvent};
 pub use mode::Mode;
-pub use registers::{RegisterContent, Registers};
+pub use registers::{Clipboard, RegisterContent, Registers};

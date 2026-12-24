@@ -19,6 +19,21 @@ impl RegisterContent {
         Self { values, linewise }
     }
 
+    /// The form other programs see: whole lines always end with a newline.
+    fn to_clipboard_text(&self) -> String {
+        if !self.linewise {
+            return self.values.join("\n");
+        }
+        let mut out = String::new();
+        for v in &self.values {
+            out.push_str(v);
+            if !v.ends_with('\n') {
+                out.push('\n');
+            }
+        }
+        out
+    }
+
     pub fn value_for_cursor(&self, cursor_idx: usize) -> &str {
         if self.values.is_empty() {
             ""
@@ -33,9 +48,20 @@ impl RegisterContent {
     }
 }
 
-#[derive(Debug, Default, Clone)]
+/// Access to the system clipboard, provided by the frontend.
+pub trait Clipboard {
+    /// `Ok(None)` means the clipboard holds something other than text, or nothing.
+    fn get(&mut self) -> Result<Option<String>, String>;
+    fn set(&mut self, text: &str) -> Result<(), String>;
+}
+
+#[derive(Default)]
 pub struct Registers {
     map: HashMap<char, RegisterContent>,
+    clipboard: Option<Box<dyn Clipboard>>,
+    /// `:set clipboard=unnamedplus`: use the clipboard when no register is given.
+    pub unnamed_clipboard: bool,
+    clipboard_error: Option<String>,
 }
 
 impl Registers {
@@ -43,12 +69,36 @@ impl Registers {
         Self::default()
     }
 
+    pub fn set_clipboard(&mut self, clipboard: Box<dyn Clipboard>) {
+        self.clipboard = Some(clipboard);
+    }
+
+    /// The latest clipboard failure that has not been reported yet.
+    pub fn take_error(&mut self) -> Option<String> {
+        self.clipboard_error.take()
+    }
+
+    /// Resolve the register to use: `"*` is the same clipboard as `"+`.
+    fn target(&self, reg: Option<char>) -> char {
+        match reg {
+            Some('*') => '+',
+            Some(c) => c,
+            None if self.unnamed_clipboard => '+',
+            None => '"',
+        }
+    }
+
     /// Store yanked/deleted content into the specified register (or `"` default).
     /// Also updates `"0` on yanks and ignores writes to the black-hole register `"_`.
     pub fn write(&mut self, reg: Option<char>, content: RegisterContent, is_yank: bool) {
-        let target = reg.unwrap_or('"');
+        let target = self.target(reg);
         if target == '_' {
             return;
+        }
+        if target == '+' {
+            if let Some(clipboard) = &mut self.clipboard {
+                self.clipboard_error = clipboard.set(&content.to_clipboard_text()).err();
+            }
         }
         if target.is_ascii_uppercase() {
             // Vim uppercase register appends to the lowercase register!
@@ -75,11 +125,40 @@ impl Registers {
         }
     }
 
-    pub fn read(&self, reg: Option<char>) -> Option<&RegisterContent> {
-        let target = reg.unwrap_or('"').to_ascii_lowercase();
+    /// Store a recorded macro. Unlike a yank it leaves the unnamed register alone;
+    /// an uppercase register appends.
+    pub fn write_macro(&mut self, reg: char, keys: &str) {
+        let lower = reg.to_ascii_lowercase();
+        let mut text = match self.map.get(&lower) {
+            Some(old) if reg.is_ascii_uppercase() => old.values.join("\n"),
+            _ => String::new(),
+        };
+        text.push_str(keys);
+        self.map.insert(lower, RegisterContent::single(text, false));
+    }
+
+    pub fn read(&mut self, reg: Option<char>) -> Option<RegisterContent> {
+        let target = self.target(reg).to_ascii_lowercase();
         if target == '_' {
             return None;
         }
-        self.map.get(&target)
+        if target == '+' {
+            if let Some(clipboard) = &mut self.clipboard {
+                match clipboard.get() {
+                    Ok(text) => return self.clipboard_content(text?.replace("\r\n", "\n")),
+                    Err(e) => self.clipboard_error = Some(e),
+                }
+            }
+        }
+        self.map.get(&target).cloned()
+    }
+
+    fn clipboard_content(&self, text: String) -> Option<RegisterContent> {
+        // Our own copy still knows its cursors and whether it was whole lines.
+        if let Some(own) = self.map.get(&'+').filter(|c| c.to_clipboard_text() == text) {
+            return Some(own.clone());
+        }
+        let linewise = text.ends_with('\n');
+        Some(RegisterContent::single(text, linewise))
     }
 }
