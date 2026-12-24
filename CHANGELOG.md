@@ -2,6 +2,14 @@
 
 이 프로젝트의 주요 변경 사항을 기록합니다. 버전은 [Semantic Versioning](https://semver.org/lang/ko/)을 따릅니다.
 
+## [0.1.0-alpha.3] - 2026-12-24
+
+### 추가
+
+- `<C-e>`(아래로 스크롤) / `<C-y>`(위로 스크롤) 뷰포트 줄 단위 스크롤 지원 (`5<C-e>`, `3<C-y>` 등 카운트 접두사 포함)
+  - 커서가 `scrolloff`를 포함한 가시 영역 안에 있으면 제자리를 유지하고, 경계를 벗어날 때만 최소한으로 끌어옴
+  - `Visual` / `VisualLine` 모드에서 스크롤 시 선택 앵커를 유지한 채 확장
+
 ## [0.1.0-alpha.2] - 2026-12-24
 
 ### 변경
@@ -50,5 +58,6 @@
 - TypeScript 파일은 JavaScript 문법으로 강조합니다.
 - 사전 빌드 바이너리는 macOS(Apple Silicon)만 제공합니다. Linux와 Windows에서는 테스트하지 않았습니다.
 
+[0.1.0-alpha.3]: https://github.com/minusmo/vilix/compare/v0.1.0-alpha.2...v0.1.0-alpha.3
 [0.1.0-alpha.2]: https://github.com/minusmo/vilix/compare/v0.1.0-alpha.1...v0.1.0-alpha.2
 [0.1.0-alpha.1]: https://github.com/minusmo/vilix/releases/tag/v0.1.0-alpha.1
