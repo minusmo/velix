@@ -33,6 +33,11 @@ tabstop = 4
 # Minimum lines to keep visible above and below the cursor
 scrolloff = 5
 
+# File explorer sidebar settings
+[explorer]
+# Sidebar position: \"left\" or \"right\"
+position = \"left\"
+
 # Per-language LSP server overrides (optional; auto-detected from PATH if omitted).
 # Supported keys: rust, python, javascript (typescript), go, c (cpp), java, zig, json, toml
 # When `args` is omitted, built-in presets add default flags automatically
@@ -71,6 +76,40 @@ fn default_tabstop() -> usize {
 
 fn default_scrolloff() -> usize {
     5
+}
+
+/// Which side of the editor the File Explorer sidebar is docked on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ExplorerPosition {
+    #[default]
+    Left,
+    Right,
+}
+
+impl ExplorerPosition {
+    pub fn from_str_opt(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "left" | "l" => Some(Self::Left),
+            "right" | "r" => Some(Self::Right),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Right => "right",
+        }
+    }
+}
+
+/// File explorer settings under `[explorer]` in `config.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExplorerConfig {
+    #[serde(default)]
+    pub position: ExplorerPosition,
 }
 
 /// Per-language LSP override under `[lsp.<lang>]` in `config.toml`.
@@ -114,6 +153,8 @@ pub struct Config {
     pub tabstop: usize,
     #[serde(default = "default_scrolloff")]
     pub scrolloff: usize,
+    #[serde(default)]
+    pub explorer: ExplorerConfig,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub lsp: BTreeMap<String, LspServerConfig>,
 }
@@ -128,6 +169,7 @@ impl Default for Config {
             diagnostics: default_true(),
             tabstop: default_tabstop(),
             scrolloff: default_scrolloff(),
+            explorer: ExplorerConfig::default(),
             lsp: BTreeMap::new(),
         }
     }
@@ -341,5 +383,19 @@ enabled = false
         let serialized = toml::to_string_pretty(&cfg).unwrap();
         let reparsed: Config = toml::from_str(&serialized).unwrap();
         assert_eq!(reparsed, cfg);
+    }
+
+    #[test]
+    fn explorer_position_parses_and_roundtrips() {
+        let cfg: Config = toml::from_str("[explorer]\nposition = \"right\"\n").unwrap();
+        assert_eq!(cfg.explorer.position, ExplorerPosition::Right);
+
+        let serialized = toml::to_string_pretty(&cfg).unwrap();
+        let reparsed: Config = toml::from_str(&serialized).unwrap();
+        assert_eq!(reparsed.explorer.position, ExplorerPosition::Right);
+
+        assert_eq!(ExplorerPosition::from_str_opt("left"), Some(ExplorerPosition::Left));
+        assert_eq!(ExplorerPosition::from_str_opt("RIGHT"), Some(ExplorerPosition::Right));
+        assert_eq!(ExplorerPosition::from_str_opt("top"), None);
     }
 }

@@ -2,6 +2,15 @@
 
 이 프로젝트의 주요 변경 사항을 기록합니다. 버전은 [Semantic Versioning](https://semver.org/lang/ko/)을 따릅니다.
 
+## [0.1.0-alpha.11] - 2026-12-25
+
+### 추가
+
+- **파일 익스플로러 사이드바 위치 설정 (`left` / `right`)**
+  - `~/.config/velix/config.toml`의 `[explorer]` 섹션에서 `position = "left"` 또는 `position = "right"`로 사이드바 위치를 지정할 수 있습니다.
+  - 에디터 안에서 `:set explorer_position=right` / `:set explorer_position=left` (줄임말 `:set explorer=right`)로 즉시 전환할 수 있으며, 변경 사항이 `config.toml`에 자동 저장됩니다.
+  - 위치에 맞춰 창 포커스 방향도 자동으로 연동됩니다 (`left`는 `<C-w>h`/`l`, `right`는 `<C-w>l`/`h`).
+
 ## [0.1.0-alpha.10] - 2026-12-25
 
 ### 추가
@@ -155,6 +164,7 @@
 - TypeScript 파일은 JavaScript 문법으로 강조합니다.
 - 사전 빌드 바이너리는 macOS(Apple Silicon)만 제공합니다. Linux와 Windows에서는 테스트하지 않았습니다.
 
+[0.1.0-alpha.11]: https://github.com/minusmo/velix/compare/v0.1.0-alpha.10...v0.1.0-alpha.11
 [0.1.0-alpha.10]: https://github.com/minusmo/velix/compare/v0.1.0-alpha.9...v0.1.0-alpha.10
 [0.1.0-alpha.9]: https://github.com/minusmo/velix/compare/v0.1.0-alpha.8...v0.1.0-alpha.9
 [0.1.0-alpha.8]: https://github.com/minusmo/velix/compare/v0.1.0-alpha.7...v0.1.0-alpha.8

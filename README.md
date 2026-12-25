@@ -23,14 +23,14 @@
   - `nucleo-matcher`(Helix의 퍼지 매처) + `ignore` 기반 파일 피커 / 버퍼 피커 / 실시간 전역 Grep / AST 심볼 피커 / 진단 피커 + 실시간 미리보기
   - 수직/수평 화면 분할(`<C-w>v`, `<C-w>s`, `<C-w>h/j/k/l`, `<C-w>q`), Which-Key 팝업, 인라인 진단 가상 텍스트, 5종 True-Color 테마(기본: `monochrome`, 외 `catppuccin`, `tokyonight`, `gruvbox`, `helix`)
 
-> **알파 버전 (0.1.0-alpha.10)** — 아직 안정 버전이 아닙니다. 버전 관리 중인 파일에서 사용하기를 권장하며, 미지원 기능은 [CHANGELOG의 알려진 제한](CHANGELOG.md#알려진-제한)을 확인하세요.
+> **알파 버전 (0.1.0-alpha.11)** — 아직 안정 버전이 아닙니다. 버전 관리 중인 파일에서 사용하기를 권장하며, 미지원 기능은 [CHANGELOG의 알려진 제한](CHANGELOG.md#알려진-제한)을 확인하세요.
 
 ## 설치
 
 **소스에서 설치** (macOS / Linux — Rust와 C 컴파일러 필요)
 
 ```bash
-cargo install --locked --git https://github.com/minusmo/velix --tag v0.1.0-alpha.10 velix-term
+cargo install --locked --git https://github.com/minusmo/velix --tag v0.1.0-alpha.11 velix-term
 ```
 
 `velix`를 처음 실행하면 `~/.config/velix/config.toml` (또는 `$XDG_CONFIG_HOME/velix/config.toml`)이 없을 때 기본 설정 파일이 자동으로 생성됩니다. 에디터를 열지 않고 미리 생성하려면 `velix --init-config`를 실행하면 됩니다.
@@ -90,7 +90,7 @@ cargo run --release -- [파일경로...]
 ### 내장 올인원 Leader (`<Space>`) & 파일 익스플로러 / LSP
 | 키 | 동작 |
 |---|---|
-| `<Space>e` / `<Space>E` / `:Ex [경로]` | 파일 익스플로러 사이드바 토글 / 포커스 및 현재 파일 위치 펼치기 (`velix .`으로 디렉터리 직접 열기도 지원) |
+| `<Space>e` / `<Space>E` / `:Ex [경로]` | 파일 익스플로러 사이드바 토글 / 포커스 및 현재 파일 위치 펼치기 (`velix .`으로 디렉터리 직접 열기, `config.toml`의 `[explorer] position = "left"\|"right"` 또는 `:set explorer_position=right`로 위치 변경 가능) |
 | 익스플로러 내 `j`/`k`/`h`/`l`/`Enter` | 트리 탐색, 폴더 접기·펼치기, 파일 열기 (`p`: 미리보기, `v`/`s`: 분할 열기, `<C-w>h`/`l`: 창 전환) |
 | 익스플로러 내 `a` / `r` / `d` / `/` / `H` | 파일·폴더 생성(`/`로 끝나면 폴더) / 이름 변경 / 삭제 확인 / 실시간 필터 / 숨김 파일 토글 (`-`/`C` 루트 이동, `<`/`>` 너비 조절) |
 | `<Space>f` / `b` / `/` | 퍼지 파일 피커 / 버퍼 스위처 / 전역 Grep |

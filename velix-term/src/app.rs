@@ -12,7 +12,7 @@ use velix_core::{
 use velix_lsp::{CompletionCandidate, LspEvent, LspManager};
 use velix_vim::{EditorEffect, KeyCode, KeyEvent, Mode, RegisterContent, VimEngine, WindowDir};
 
-use crate::config::{Config, LspServerConfig};
+use crate::config::{Config, ExplorerConfig, ExplorerPosition, LspServerConfig};
 use crate::explorer::{ExplorerPrompt, ExplorerState};
 use crate::picker::{PickerItem, PickerState, PickerTarget};
 use crate::theme::Theme;
@@ -33,6 +33,7 @@ pub struct EditorOptions {
     pub relativenumber: bool,
     pub inline_diagnostics: bool,
     pub scrolloff: usize,
+    pub explorer_position: ExplorerPosition,
 }
 
 impl Default for EditorOptions {
@@ -42,6 +43,7 @@ impl Default for EditorOptions {
             relativenumber: true,
             inline_diagnostics: true,
             scrolloff: 5,
+            explorer_position: ExplorerPosition::Left,
         }
     }
 }
@@ -210,6 +212,7 @@ impl App {
                 self.options.relativenumber = cfg.relativenumber;
                 self.options.inline_diagnostics = cfg.diagnostics;
                 self.options.scrolloff = cfg.scrolloff;
+                self.options.explorer_position = cfg.explorer.position;
                 self.vim.tabstop = cfg.tabstop.clamp(1, 16);
                 let (overrides, unknown) = cfg.lsp_overrides();
                 self.lsp_configs = cfg.lsp;
@@ -244,6 +247,9 @@ impl App {
             diagnostics: self.options.inline_diagnostics,
             tabstop: self.vim.tabstop,
             scrolloff: self.options.scrolloff,
+            explorer: ExplorerConfig {
+                position: self.options.explorer_position,
+            },
             lsp: self.lsp_configs.clone(),
         }
     }
@@ -871,12 +877,22 @@ impl App {
             if let Some(ex) = self.explorer.as_mut() {
                 ex.pending_ctrl_w = false;
             }
-            match key.code {
-                CtKeyCode::Char('l') | CtKeyCode::Char('w') | CtKeyCode::Right => {
+            match (self.options.explorer_position, key.code) {
+                (
+                    ExplorerPosition::Left,
+                    CtKeyCode::Char('l') | CtKeyCode::Char('w') | CtKeyCode::Right,
+                ) => {
                     self.explorer_focused = false;
                     self.active_pane = 0;
                 }
-                CtKeyCode::Char('q') | CtKeyCode::Char('c') => {
+                (
+                    ExplorerPosition::Right,
+                    CtKeyCode::Char('h') | CtKeyCode::Char('w') | CtKeyCode::Left,
+                ) => {
+                    self.explorer_focused = false;
+                    self.active_pane = self.panes.len().saturating_sub(1);
+                }
+                (_, CtKeyCode::Char('q') | CtKeyCode::Char('c')) => {
                     self.close_explorer();
                 }
                 _ => {}
@@ -916,9 +932,13 @@ impl App {
                         ex.scroll_half_page(false);
                     }
                 }
-                CtKeyCode::Char('l') => {
+                CtKeyCode::Char('l') if self.options.explorer_position == ExplorerPosition::Left => {
                     self.explorer_focused = false;
                     self.active_pane = 0;
+                }
+                CtKeyCode::Char('h') if self.options.explorer_position == ExplorerPosition::Right => {
+                    self.explorer_focused = false;
+                    self.active_pane = self.panes.len().saturating_sub(1);
                 }
                 _ => {}
             }
@@ -1519,10 +1539,16 @@ impl App {
                 self.active_pane = self.panes.len() - 1;
             }
             EditorEffect::WindowFocus(dir) => {
-                if dir == WindowDir::Left
+                let focus_left_explorer = dir == WindowDir::Left
                     && self.explorer_open
-                    && (self.active_pane == 0 || self.split_axis == SplitAxis::Horizontal)
-                {
+                    && self.options.explorer_position == ExplorerPosition::Left
+                    && (self.active_pane == 0 || self.split_axis == SplitAxis::Horizontal);
+                let focus_right_explorer = dir == WindowDir::Right
+                    && self.explorer_open
+                    && self.options.explorer_position == ExplorerPosition::Right
+                    && (self.active_pane + 1 >= self.panes.len()
+                        || self.split_axis == SplitAxis::Horizontal);
+                if focus_left_explorer || focus_right_explorer {
                     self.explorer_focused = true;
                 } else if self.panes.len() > 1 {
                     match dir {
@@ -1629,6 +1655,26 @@ impl App {
                         }
                         self.status_message = format!("scrolloff={}", self.options.scrolloff);
                     }
+                    "explorer_position" | "explorer" => match value.as_deref() {
+                        None => {
+                            self.status_message = format!(
+                                "explorer_position={}",
+                                self.options.explorer_position.as_str()
+                            );
+                        }
+                        Some(v) => {
+                            if let Some(pos) = ExplorerPosition::from_str_opt(v) {
+                                self.options.explorer_position = pos;
+                                changed = true;
+                                self.status_message =
+                                    format!("explorer_position={}", pos.as_str());
+                            } else {
+                                self.status_message = format!(
+                                    "Unknown explorer_position '{v}' (use left or right)"
+                                );
+                            }
+                        }
+                    },
                     _ => {
                         self.status_message = format!(
                             "Option '{name}'{} not recognized",
@@ -2823,6 +2869,62 @@ mod tests {
         app.handle_crossterm_key(CtKeyEvent::new(CtKeyCode::Char(' '), KeyModifiers::NONE));
         app.handle_crossterm_key(CtKeyEvent::new(CtKeyCode::Char('e'), KeyModifiers::NONE));
         assert!(!app.explorer_open);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explorer_position_config_set_and_right_side_focus_navigation() {
+        let dir = std::env::temp_dir().join(format!(
+            "velix-explorer-pos-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.txt");
+        std::fs::write(&file, "hello\n").unwrap();
+        let cfg_path = dir.join("config.toml");
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut app = App::new_with_config(
+            dir.clone(),
+            &[file.clone()],
+            tx,
+            Some(cfg_path.clone()),
+        )
+        .unwrap();
+        assert_eq!(app.options.explorer_position, ExplorerPosition::Left);
+
+        // Change position via :set and verify persistence
+        for ch in ":set explorer_position=right".chars() {
+            app.handle_crossterm_key(CtKeyEvent::new(CtKeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_crossterm_key(CtKeyEvent::new(CtKeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.options.explorer_position, ExplorerPosition::Right);
+
+        // Restarting loads [explorer] position = "right"
+        let (tx2, _rx2) = mpsc::unbounded_channel();
+        let mut restarted = App::new_with_config(
+            dir.clone(),
+            &[file],
+            tx2,
+            Some(cfg_path),
+        )
+        .unwrap();
+        assert_eq!(restarted.options.explorer_position, ExplorerPosition::Right);
+
+        // Open explorer (<Space>e) -> focused; <C-w>h returns to editor; <C-w>l focuses right explorer
+        restarted.handle_crossterm_key(CtKeyEvent::new(CtKeyCode::Char(' '), KeyModifiers::NONE));
+        restarted.handle_crossterm_key(CtKeyEvent::new(CtKeyCode::Char('e'), KeyModifiers::NONE));
+        assert!(restarted.explorer_open && restarted.explorer_focused);
+
+        restarted.handle_crossterm_key(CtKeyEvent::new(CtKeyCode::Char('w'), KeyModifiers::CONTROL));
+        restarted.handle_crossterm_key(CtKeyEvent::new(CtKeyCode::Char('h'), KeyModifiers::NONE));
+        assert!(!restarted.explorer_focused);
+
+        restarted.handle_crossterm_key(CtKeyEvent::new(CtKeyCode::Char('w'), KeyModifiers::CONTROL));
+        restarted.handle_crossterm_key(CtKeyEvent::new(CtKeyCode::Char('l'), KeyModifiers::NONE));
+        assert!(restarted.explorer_focused);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

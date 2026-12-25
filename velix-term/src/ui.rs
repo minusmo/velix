@@ -7,6 +7,7 @@ use velix_core::{DiskStatus, movement, search, DiagnosticSeverity, Document, Hig
 use velix_vim::Mode;
 
 use crate::app::{App, SplitAxis};
+use crate::config::ExplorerPosition;
 use crate::explorer::ExplorerPrompt;
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
@@ -38,17 +39,28 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         let desired = app.explorer.as_ref().map(|e| e.width).unwrap_or(32);
         let max_w = (editor_area.width / 2).max(12);
         let sidebar_w = desired.min(max_w).min(editor_area.width.saturating_sub(4));
-        let cols = Layout::default()
-            .direction(LayoutDir::Horizontal)
-            .constraints([Constraint::Length(sidebar_w), Constraint::Min(1)])
-            .split(editor_area);
-        let explorer_rect = cols[0];
+        let (explorer_rect, panes_rect) = match app.options.explorer_position {
+            ExplorerPosition::Left => {
+                let cols = Layout::default()
+                    .direction(LayoutDir::Horizontal)
+                    .constraints([Constraint::Length(sidebar_w), Constraint::Min(1)])
+                    .split(editor_area);
+                (cols[0], cols[1])
+            }
+            ExplorerPosition::Right => {
+                let cols = Layout::default()
+                    .direction(LayoutDir::Horizontal)
+                    .constraints([Constraint::Min(1), Constraint::Length(sidebar_w)])
+                    .split(editor_area);
+                (cols[1], cols[0])
+            }
+        };
         if let Some(ex) = app.explorer.as_mut() {
             ex.last_height = explorer_rect.height.saturating_sub(2) as usize;
             ex.ensure_visible();
         }
         render_explorer(frame, app, explorer_rect);
-        cols[1]
+        panes_rect
     } else {
         editor_area
     };
@@ -778,8 +790,12 @@ fn render_command_bar(frame: &mut Frame, app: &App, area: Rect) {
                 return;
             }
             if ex.pending_ctrl_w {
+                let focus_hint = match app.options.explorer_position {
+                    ExplorerPosition::Left => "l/w",
+                    ExplorerPosition::Right => "h/w",
+                };
                 let content = Line::from(Span::styled(
-                    " <C-w> (l/w: focus editor, q: close explorer)",
+                    format!(" <C-w> ({focus_hint}: focus editor, q: close explorer)"),
                     Style::default()
                         .fg(app.theme.accent)
                         .add_modifier(Modifier::BOLD),
@@ -1238,6 +1254,20 @@ mod tests {
             .collect::<Vec<_>>()
             .join("");
         assert!(rendered.contains("Filter explorer:"));
+
+        // Switch explorer position to Right and verify entries render in the right half
+        app.handle_crossterm_key(CtKeyEvent::new(CtKeyCode::Esc, KeyModifiers::NONE));
+        app.options.explorer_position = ExplorerPosition::Right;
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let mut right_half = String::new();
+        for y in 0..28 {
+            for x in 68..100 {
+                right_half.push_str(buf[(x, y)].symbol());
+            }
+        }
+        assert!(right_half.contains("docs/"));
+        assert!(right_half.contains("hello.txt"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
