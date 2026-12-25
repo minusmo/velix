@@ -79,6 +79,24 @@ pub struct ServerSpec {
     pub args: &'static [&'static str],
 }
 
+/// Per-language LSP override loaded from `[lsp.<lang>]` in `config.toml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspServerOverride {
+    pub enabled: bool,
+    pub command: Option<String>,
+    pub args: Option<Vec<String>>,
+}
+
+impl Default for LspServerOverride {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            command: None,
+            args: None,
+        }
+    }
+}
+
 pub fn default_servers(lang: LanguageId) -> &'static [ServerSpec] {
     match lang {
         LanguageId::Rust => &[ServerSpec {
@@ -86,6 +104,14 @@ pub fn default_servers(lang: LanguageId) -> &'static [ServerSpec] {
             args: &[],
         }],
         LanguageId::Python => &[
+            ServerSpec {
+                command: "ty",
+                args: &["server"],
+            },
+            ServerSpec {
+                command: "pyrefly",
+                args: &["lsp"],
+            },
             ServerSpec {
                 command: "basedpyright-langserver",
                 args: &["--stdio"],
@@ -117,6 +143,14 @@ pub fn default_servers(lang: LanguageId) -> &'static [ServerSpec] {
             command: "clangd",
             args: &[],
         }],
+        LanguageId::Java => &[ServerSpec {
+            command: "jdtls",
+            args: &[],
+        }],
+        LanguageId::Zig => &[ServerSpec {
+            command: "zls",
+            args: &[],
+        }],
         LanguageId::Json => &[ServerSpec {
             command: "vscode-json-language-server",
             args: &["--stdio"],
@@ -129,6 +163,64 @@ pub fn default_servers(lang: LanguageId) -> &'static [ServerSpec] {
     }
 }
 
+/// Resolve a configured `command` and optional `args` into the actual executable
+/// command string and argument list.
+///
+/// When `args` is `None`, known server presets automatically receive their
+/// standard LSP subcommand/flags (e.g. `ty` -> `["server"]`, `pyrefly` -> `["lsp"]`,
+/// `pyright` -> `pyright-langserver --stdio`, `jdtls` / `zls` -> `[]`).
+/// When `args` is `Some(...)`, the user's `command` and `args` are used verbatim.
+pub fn resolve_override_spec(command: &str, args: Option<&[String]>) -> (String, Vec<String>) {
+    let trimmed = command.trim();
+    if let Some(explicit_args) = args {
+        return (trimmed.to_string(), explicit_args.to_vec());
+    }
+
+    // Friendly shorthand names when no path separator is used.
+    if !trimmed.contains('/') && !trimmed.contains('\\') {
+        match trimmed {
+            "basedpyright" => {
+                return (
+                    "basedpyright-langserver".to_string(),
+                    vec!["--stdio".to_string()],
+                );
+            }
+            "pyright" => {
+                return (
+                    "pyright-langserver".to_string(),
+                    vec!["--stdio".to_string()],
+                );
+            }
+            _ => {}
+        }
+    }
+
+    let base = command_display_name(trimmed);
+    let preset_args: &[&str] = match base.as_str() {
+        "ty" => &["server"],
+        "pyrefly" => &["lsp"],
+        "basedpyright-langserver"
+        | "pyright-langserver"
+        | "typescript-language-server"
+        | "vtsls"
+        | "vscode-json-language-server" => &["--stdio"],
+        "taplo" => &["lsp", "stdio"],
+        _ => &[],
+    };
+    (
+        trimmed.to_string(),
+        preset_args.iter().map(|s| (*s).to_string()).collect(),
+    )
+}
+
+fn command_display_name(command: &str) -> String {
+    let name = Path::new(command)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(command);
+    name.strip_suffix(".exe").unwrap_or(name).to_string()
+}
+
 fn root_markers(lang: LanguageId) -> &'static [&'static str] {
     match lang {
         LanguageId::Rust => &["Cargo.toml"],
@@ -136,12 +228,25 @@ fn root_markers(lang: LanguageId) -> &'static [&'static str] {
         LanguageId::JavaScript => &["tsconfig.json", "jsconfig.json", "package.json"],
         LanguageId::Python => &[
             "pyproject.toml",
+            "ty.toml",
+            "pyrefly.toml",
             "pyrightconfig.json",
             "setup.py",
             "setup.cfg",
             "requirements.txt",
         ],
         LanguageId::C => &["compile_commands.json", ".clangd", "CMakeLists.txt", "Makefile"],
+        LanguageId::Java => &[
+            "pom.xml",
+            "build.gradle",
+            "build.gradle.kts",
+            "settings.gradle",
+            "settings.gradle.kts",
+            "mvnw",
+            "gradlew",
+            ".project",
+        ],
+        LanguageId::Zig => &["build.zig", "build.zig.zon", "zls.json"],
         LanguageId::Json | LanguageId::Toml | LanguageId::PlainText => &[],
     }
 }
@@ -190,16 +295,29 @@ pub fn detect_project_root(lang: LanguageId, file_path: Option<&Path>, fallback_
     fallback_root.to_path_buf()
 }
 
-fn find_in_path(cmd: &str) -> bool {
+fn expand_tilde(cmd: &str) -> PathBuf {
+    if let Some(rest) = cmd.strip_prefix("~/") {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    PathBuf::from(cmd)
+}
+
+fn resolve_command_path(cmd: &str) -> Option<PathBuf> {
+    let expanded = expand_tilde(cmd);
+    if cmd.contains('/') || cmd.contains('\\') || expanded.is_absolute() {
+        return is_executable(&expanded).then_some(expanded);
+    }
     if let Ok(path_var) = std::env::var("PATH") {
         for dir in std::env::split_paths(&path_var) {
             let full = dir.join(cmd);
             if is_executable(&full) {
-                return true;
+                return Some(full);
             }
         }
     }
-    false
+    None
 }
 
 #[cfg(unix)]
@@ -365,11 +483,31 @@ impl LspClient {
         root_dir: &Path,
         event_tx: mpsc::UnboundedSender<LspEvent>,
     ) -> Result<Self> {
+        let args: Vec<String> = spec.args.iter().map(|a| (*a).to_string()).collect();
+        let display_name = command_display_name(spec.command);
+        Self::spawn_command(
+            language,
+            Path::new(spec.command),
+            &display_name,
+            &args,
+            root_dir,
+            event_tx,
+        )
+    }
+
+    pub fn spawn_command(
+        language: LanguageId,
+        executable: &Path,
+        display_name: &str,
+        args: &[String],
+        root_dir: &Path,
+        event_tx: mpsc::UnboundedSender<LspEvent>,
+    ) -> Result<Self> {
         tokio::runtime::Handle::try_current()
             .map_err(|_| anyhow!("LSP requires an active Tokio runtime"))?;
         let canonical_root = std::fs::canonicalize(root_dir).unwrap_or_else(|_| root_dir.to_path_buf());
-        let mut child = Command::new(spec.command)
-            .args(spec.args)
+        let mut child = Command::new(executable)
+            .args(args)
             .current_dir(&canonical_root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -468,7 +606,7 @@ impl LspClient {
 
         // Reader task
         let pending_reader = Arc::clone(&pending);
-        let server_name = spec.command.to_string();
+        let server_name = display_name.to_string();
         let server_name_task = server_name.clone();
         let root_for_reader = canonical_root.clone();
         tokio::spawn(async move {
@@ -888,12 +1026,14 @@ fn parse_completions(result: Option<&Value>) -> Vec<CompletionCandidate> {
         .collect()
 }
 
-/// Manages zero-config language servers per `LanguageId` in the current workspace.
+/// Manages language servers per `LanguageId` in the current workspace, with
+/// zero-config auto-detection and optional `[lsp.<lang>]` overrides from `config.toml`.
 pub struct LspManager {
     root_dir: PathBuf,
     event_tx: mpsc::UnboundedSender<LspEvent>,
     clients: HashMap<LanguageId, LspClient>,
     unavailable: HashMap<LanguageId, String>,
+    overrides: HashMap<LanguageId, LspServerOverride>,
 }
 
 impl LspManager {
@@ -903,7 +1043,14 @@ impl LspManager {
             event_tx,
             clients: HashMap::new(),
             unavailable: HashMap::new(),
+            overrides: HashMap::new(),
         }
+    }
+
+    /// Replace per-language server overrides (from `[lsp.<lang>]` in `config.toml`).
+    pub fn set_overrides(&mut self, overrides: HashMap<LanguageId, LspServerOverride>) {
+        self.overrides = overrides;
+        self.unavailable.clear();
     }
 
     pub fn ensure_client(&mut self, language: LanguageId, file_path: Option<&Path>) -> Option<&LspClient> {
@@ -913,11 +1060,64 @@ impl LspManager {
         if self.unavailable.contains_key(&language) {
             return None;
         }
-        let specs = default_servers(language);
+
         let project_root = detect_project_root(language, file_path, &self.root_dir);
+
+        if let Some(ov) = self.overrides.get(&language).cloned() {
+            if !ov.enabled {
+                self.unavailable
+                    .insert(language, "disabled in config".to_string());
+                return None;
+            }
+            if let Some(cmd) = ov
+                .command
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let (resolved_cmd, args) = resolve_override_spec(cmd, ov.args.as_deref());
+                let Some(exe_path) = resolve_command_path(&resolved_cmd) else {
+                    self.unavailable.insert(
+                        language,
+                        format!("{resolved_cmd} not found (configured in config.toml)"),
+                    );
+                    return None;
+                };
+                let display_name = command_display_name(&resolved_cmd);
+                match LspClient::spawn_command(
+                    language,
+                    &exe_path,
+                    &display_name,
+                    &args,
+                    &project_root,
+                    self.event_tx.clone(),
+                ) {
+                    Ok(client) => {
+                        self.clients.insert(language, client);
+                        return self.clients.get(&language);
+                    }
+                    Err(e) => {
+                        self.unavailable
+                            .insert(language, format!("{display_name} failed: {e}"));
+                        return None;
+                    }
+                }
+            }
+        }
+
+        let specs = default_servers(language);
         for spec in specs {
-            if find_in_path(spec.command) {
-                match LspClient::spawn(language, spec, &project_root, self.event_tx.clone()) {
+            if let Some(exe_path) = resolve_command_path(spec.command) {
+                let args: Vec<String> = spec.args.iter().map(|a| (*a).to_string()).collect();
+                let display_name = command_display_name(spec.command);
+                match LspClient::spawn_command(
+                    language,
+                    &exe_path,
+                    &display_name,
+                    &args,
+                    &project_root,
+                    self.event_tx.clone(),
+                ) {
                     Ok(client) => {
                         self.clients.insert(language, client);
                         return self.clients.get(&language);
@@ -930,9 +1130,14 @@ impl LspManager {
                 }
             }
         }
-        if let Some(first) = specs.first() {
-            self.unavailable
-                .insert(language, format!("{} not installed", first.command));
+        if !specs.is_empty() {
+            let reason = if specs.len() == 1 {
+                format!("{} not installed", specs[0].command)
+            } else {
+                let names: Vec<&str> = specs.iter().map(|s| s.command).collect();
+                format!("not installed (tried: {})", names.join(", "))
+            };
+            self.unavailable.insert(language, reason);
         }
         None
     }
@@ -1030,7 +1235,79 @@ mod tests {
     }
 
     #[test]
-    fn detects_workspace_root_for_nested_rust_and_go_files() {
+    fn resolves_builtin_presets_and_explicit_args_overrides() {
+        assert_eq!(
+            resolve_override_spec("ty", None),
+            ("ty".to_string(), vec!["server".to_string()])
+        );
+        assert_eq!(
+            resolve_override_spec("/opt/homebrew/bin/ty", None),
+            ("/opt/homebrew/bin/ty".to_string(), vec!["server".to_string()])
+        );
+        assert_eq!(
+            resolve_override_spec("pyrefly", None),
+            ("pyrefly".to_string(), vec!["lsp".to_string()])
+        );
+        assert_eq!(
+            resolve_override_spec("basedpyright", None),
+            ("basedpyright-langserver".to_string(), vec!["--stdio".to_string()])
+        );
+        assert_eq!(
+            resolve_override_spec("pyright", None),
+            ("pyright-langserver".to_string(), vec!["--stdio".to_string()])
+        );
+        assert_eq!(
+            resolve_override_spec("jdtls", None),
+            ("jdtls".to_string(), Vec::<String>::new())
+        );
+        assert_eq!(
+            resolve_override_spec("zls", None),
+            ("zls".to_string(), Vec::<String>::new())
+        );
+
+        let custom_args = vec!["-data".to_string(), "/tmp/jdtls-ws".to_string()];
+        assert_eq!(
+            resolve_override_spec("jdtls", Some(&custom_args)),
+            ("jdtls".to_string(), custom_args)
+        );
+    }
+
+    #[test]
+    fn lsp_manager_respects_disabled_and_missing_configured_override() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut mgr = LspManager::new(std::env::temp_dir(), tx);
+        mgr.set_overrides(HashMap::from([
+            (
+                LanguageId::Python,
+                LspServerOverride {
+                    enabled: false,
+                    command: Some("ty".to_string()),
+                    args: None,
+                },
+            ),
+            (
+                LanguageId::Java,
+                LspServerOverride {
+                    enabled: true,
+                    command: Some("/nonexistent/velix-custom-jdtls".to_string()),
+                    args: None,
+                },
+            ),
+        ]));
+
+        assert!(mgr.ensure_client(LanguageId::Python, None).is_none());
+        assert!(mgr
+            .detailed_info(LanguageId::Python)
+            .contains("disabled in config"));
+
+        assert!(mgr.ensure_client(LanguageId::Java, None).is_none());
+        assert!(mgr
+            .detailed_info(LanguageId::Java)
+            .contains("/nonexistent/velix-custom-jdtls not found"));
+    }
+
+    #[test]
+    fn detects_workspace_root_for_nested_rust_go_python_java_and_zig_files() {
         let base = std::env::temp_dir().join(format!("velix-root-detect-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let crate_src = base.join("ws/member/src");
@@ -1052,6 +1329,36 @@ mod tests {
 
         let go_root = detect_project_root(LanguageId::Go, Some(&go_file), &base);
         assert_eq!(go_root, base.join("goproj"));
+
+        let py_pkg = base.join("pyproj/src/pkg");
+        std::fs::create_dir_all(&py_pkg).unwrap();
+        std::fs::write(base.join("pyproj/pyrefly.toml"), "").unwrap();
+        let py_file = py_pkg.join("app.py");
+        std::fs::write(&py_file, "").unwrap();
+        assert_eq!(
+            detect_project_root(LanguageId::Python, Some(&py_file), &base),
+            base.join("pyproj")
+        );
+
+        let java_pkg = base.join("javaproj/src/main/java/com/example");
+        std::fs::create_dir_all(&java_pkg).unwrap();
+        std::fs::write(base.join("javaproj/pom.xml"), "<project/>").unwrap();
+        let java_file = java_pkg.join("Main.java");
+        std::fs::write(&java_file, "").unwrap();
+        assert_eq!(
+            detect_project_root(LanguageId::Java, Some(&java_file), &base),
+            base.join("javaproj")
+        );
+
+        let zig_pkg = base.join("zigproj/src");
+        std::fs::create_dir_all(&zig_pkg).unwrap();
+        std::fs::write(base.join("zigproj/build.zig"), "").unwrap();
+        let zig_file = zig_pkg.join("main.zig");
+        std::fs::write(&zig_file, "").unwrap();
+        assert_eq!(
+            detect_project_root(LanguageId::Zig, Some(&zig_file), &base),
+            base.join("zigproj")
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }

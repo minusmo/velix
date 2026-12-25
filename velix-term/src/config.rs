@@ -1,9 +1,12 @@
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
+use velix_core::LanguageId;
+use velix_lsp::LspServerOverride;
 
 /// Default `~/.config/velix/config.toml` written automatically on first launch
 /// (or via `velix --init-config`) when no config file exists yet.
@@ -29,6 +32,25 @@ tabstop = 4
 
 # Minimum lines to keep visible above and below the cursor
 scrolloff = 5
+
+# Per-language LSP server overrides (optional; auto-detected from PATH if omitted).
+# Supported keys: rust, python, javascript (typescript), go, c (cpp), java, zig, json, toml
+# When `args` is omitted, built-in presets add default flags automatically
+# (e.g. `ty` -> [\"server\"], `pyrefly` -> [\"lsp\"], `jdtls` / `zls` -> []).
+#
+# [lsp.python]
+# command = \"ty\"          # or \"pyrefly\", \"basedpyright\", \"pyright\", \"pylsp\"
+# # args = [\"server\"]
+#
+# [lsp.java]
+# command = \"jdtls\"
+# # args = [\"-data\", \"/path/to/workspace\"]
+#
+# [lsp.zig]
+# command = \"zls\"
+#
+# [lsp.rust]
+# enabled = false         # disable LSP for a specific language
 ";
 
 fn default_theme() -> String {
@@ -51,6 +73,28 @@ fn default_scrolloff() -> usize {
     5
 }
 
+/// Per-language LSP override under `[lsp.<lang>]` in `config.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LspServerConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args: Option<Vec<String>>,
+}
+
+impl Default for LspServerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            command: None,
+            args: None,
+        }
+    }
+}
+
 /// Persistent user configuration stored at `~/.config/velix/config.toml`
 /// (or `$XDG_CONFIG_HOME/velix/config.toml`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,6 +114,8 @@ pub struct Config {
     pub tabstop: usize,
     #[serde(default = "default_scrolloff")]
     pub scrolloff: usize,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub lsp: BTreeMap<String, LspServerConfig>,
 }
 
 impl Default for Config {
@@ -82,6 +128,7 @@ impl Default for Config {
             diagnostics: default_true(),
             tabstop: default_tabstop(),
             scrolloff: default_scrolloff(),
+            lsp: BTreeMap::new(),
         }
     }
 }
@@ -89,6 +136,28 @@ impl Default for Config {
 impl Config {
     pub fn unnamed_clipboard(&self) -> bool {
         matches!(self.clipboard.as_str(), "unnamedplus" | "unnamed")
+    }
+
+    /// Convert `[lsp.<lang>]` entries into `LspManager` overrides, returning any
+    /// unrecognized language keys so they can be reported in the status bar.
+    pub fn lsp_overrides(&self) -> (HashMap<LanguageId, LspServerOverride>, Vec<String>) {
+        let mut overrides = HashMap::new();
+        let mut unknown = Vec::new();
+        for (key, entry) in &self.lsp {
+            if let Some(lang) = LanguageId::from_name(key) {
+                overrides.insert(
+                    lang,
+                    LspServerOverride {
+                        enabled: entry.enabled,
+                        command: entry.command.clone(),
+                        args: entry.args.clone(),
+                    },
+                );
+            } else {
+                unknown.push(key.clone());
+            }
+        }
+        (overrides, unknown)
     }
 
     pub fn load(path: &Path) -> Result<Self> {
@@ -215,5 +284,62 @@ mod tests {
         loaded.save(&path).unwrap();
         assert_eq!(Config::load(&path).unwrap(), loaded);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lsp_overrides_parse_and_roundtrip_for_python_java_and_zig() {
+        let raw = r#"
+[lsp.python]
+command = "pyrefly"
+
+[lsp.java]
+command = "jdtls"
+args = ["-data", "/tmp/ws"]
+
+[lsp.zig]
+command = "zls"
+
+[lsp.rust]
+enabled = false
+"#;
+        let cfg: Config = toml::from_str(raw).unwrap();
+        let (overrides, unknown) = cfg.lsp_overrides();
+        assert!(unknown.is_empty());
+        assert_eq!(
+            overrides.get(&LanguageId::Python),
+            Some(&LspServerOverride {
+                enabled: true,
+                command: Some("pyrefly".to_string()),
+                args: None,
+            })
+        );
+        assert_eq!(
+            overrides.get(&LanguageId::Java),
+            Some(&LspServerOverride {
+                enabled: true,
+                command: Some("jdtls".to_string()),
+                args: Some(vec!["-data".to_string(), "/tmp/ws".to_string()]),
+            })
+        );
+        assert_eq!(
+            overrides.get(&LanguageId::Zig),
+            Some(&LspServerOverride {
+                enabled: true,
+                command: Some("zls".to_string()),
+                args: None,
+            })
+        );
+        assert_eq!(
+            overrides.get(&LanguageId::Rust),
+            Some(&LspServerOverride {
+                enabled: false,
+                command: None,
+                args: None,
+            })
+        );
+
+        let serialized = toml::to_string_pretty(&cfg).unwrap();
+        let reparsed: Config = toml::from_str(&serialized).unwrap();
+        assert_eq!(reparsed, cfg);
     }
 }

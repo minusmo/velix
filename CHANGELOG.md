@@ -2,6 +2,17 @@
 
 이 프로젝트의 주요 변경 사항을 기록합니다. 버전은 [Semantic Versioning](https://semver.org/lang/ko/)을 따릅니다.
 
+## [0.1.0-alpha.9] - 2026-12-25
+
+### 추가
+
+- **설정 파일 기반 LSP 서버 선택 및 Java/Zig·Python LSP 확장**
+  - `~/.config/velix/config.toml`의 `[lsp.<lang>]` 섹션에서 언어별 `command`, `args`, `enabled`를 직접 지정할 수 있습니다 (`rust`, `python`, `javascript`/`typescript`, `go`, `c`/`cpp`, `java`, `zig`, `json`, `toml`).
+  - Python 기본 후보 및 프리셋에 Astral `ty` (`ty server`)와 Meta `pyrefly` (`pyrefly lsp`)를 추가했습니다.
+  - **Java** (`.java`, `jdtls`)와 **Zig** (`.zig`/`.zon`, `zls`) 언어 인식, 프로젝트 루트 탐지(`pom.xml`, `build.gradle(.kts)`, `build.zig`, `ty.toml`, `pyrefly.toml` 등), 기본 LSP 서버 실행을 지원합니다.
+  - `args` 생략 시 내장 프리셋 인자가 자동 적용되며, 절대 경로 및 `~/...` 실행 파일 경로를 지원합니다.
+  - 초기 파일로 실행할 때도 LSP 실행 전에 `config.toml`의 `[lsp.*]` 설정이 먼저 적용되며, `:set`/`:theme` 저장 시에도 `[lsp.*]` 섹션이 유지됩니다.
+
 ## [0.1.0-alpha.8] - 2026-12-25
 
 ### 추가
@@ -134,6 +145,7 @@
 - TypeScript 파일은 JavaScript 문법으로 강조합니다.
 - 사전 빌드 바이너리는 macOS(Apple Silicon)만 제공합니다. Linux와 Windows에서는 테스트하지 않았습니다.
 
+[0.1.0-alpha.9]: https://github.com/minusmo/velix/compare/v0.1.0-alpha.8...v0.1.0-alpha.9
 [0.1.0-alpha.8]: https://github.com/minusmo/velix/compare/v0.1.0-alpha.7...v0.1.0-alpha.8
 [0.1.0-alpha.7]: https://github.com/minusmo/velix/compare/v0.1.0-alpha.6...v0.1.0-alpha.7
 [0.1.0-alpha.6]: https://github.com/minusmo/velix/compare/v0.1.0-alpha.5...v0.1.0-alpha.6

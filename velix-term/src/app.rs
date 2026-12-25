@@ -1,4 +1,4 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -11,7 +11,7 @@ use velix_core::{
 use velix_lsp::{CompletionCandidate, LspEvent, LspManager};
 use velix_vim::{EditorEffect, KeyCode, KeyEvent, Mode, VimEngine, WindowDir};
 
-use crate::config::Config;
+use crate::config::{Config, LspServerConfig};
 use crate::picker::{PickerItem, PickerState, PickerTarget};
 use crate::theme::Theme;
 
@@ -83,6 +83,8 @@ pub struct App {
     pub should_quit: bool,
     /// Optional path to `~/.config/velix/config.toml` for persisting `:set` / `:theme`.
     config_path: Option<PathBuf>,
+    /// Preserved `[lsp.<lang>]` entries from `config.toml` so `:set` / `:theme` saves keep them.
+    lsp_configs: BTreeMap<String, LspServerConfig>,
     /// Buffers whose current disk content could not be loaded, so it is not retried.
     unreadable: HashSet<DocumentId>,
     macro_frames: Vec<MacroFrame>,
@@ -95,10 +97,22 @@ pub struct App {
 }
 
 impl App {
+    #[cfg(test)]
     pub fn new(
         root_dir: PathBuf,
         files: &[PathBuf],
         lsp_tx: mpsc::UnboundedSender<LspEvent>,
+    ) -> Result<Self> {
+        Self::new_with_config(root_dir, files, lsp_tx, None)
+    }
+
+    /// Create an `App`, loading `config_path` (including `[lsp.<lang>]` overrides)
+    /// *before* opening `files` so initial buffers start the user-configured LSPs.
+    pub fn new_with_config(
+        root_dir: PathBuf,
+        files: &[PathBuf],
+        lsp_tx: mpsc::UnboundedSender<LspEvent>,
+        config_path: Option<PathBuf>,
     ) -> Result<Self> {
         let mut app = Self {
             root_dir: root_dir.clone(),
@@ -118,12 +132,17 @@ impl App {
             status_message: "Velix — Vim modal editing on a Helix engine (<Space>? for help)".into(),
             should_quit: false,
             config_path: None,
+            lsp_configs: BTreeMap::new(),
             unreadable: HashSet::new(),
             macro_frames: Vec::new(),
             macro_active: false,
             macro_synced: Vec::new(),
             typeahead: VecDeque::new(),
         };
+
+        if let Some(path) = config_path {
+            app.load_config(path);
+        }
 
         if files.is_empty() {
             let id = app.alloc_doc_id();
@@ -165,9 +184,17 @@ impl App {
                 self.options.inline_diagnostics = cfg.diagnostics;
                 self.options.scrolloff = cfg.scrolloff;
                 self.vim.tabstop = cfg.tabstop.clamp(1, 16);
+                let (overrides, unknown) = cfg.lsp_overrides();
+                self.lsp_configs = cfg.lsp;
+                self.lsp.set_overrides(overrides);
                 if let Some(e) = init_err {
                     self.status_message =
                         format!("Failed to create default config ({}): {e}", path.display());
+                } else if !unknown.is_empty() {
+                    self.status_message = format!(
+                        "Config warning: unknown [lsp.*] language(s): {}",
+                        unknown.join(", ")
+                    );
                 }
             }
             Err(e) => {
@@ -190,6 +217,7 @@ impl App {
             diagnostics: self.options.inline_diagnostics,
             tabstop: self.vim.tabstop,
             scrolloff: self.options.scrolloff,
+            lsp: self.lsp_configs.clone(),
         }
     }
 
@@ -1978,5 +2006,52 @@ mod tests {
         });
         assert!(f.app.picker.is_some());
         assert_eq!(f.app.picker.as_ref().unwrap().all_items.len(), 2);
+    }
+
+    #[test]
+    fn lsp_config_overrides_apply_before_opening_files_and_survive_theme_save() {
+        let dir = std::env::temp_dir().join(format!(
+            "velix-lsp-cfg-startup-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let py_file = dir.join("main.py");
+        std::fs::write(&py_file, "x = 1\n").unwrap();
+        let cfg_path = dir.join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            "[lsp.python]\nenabled = false\n\n[lsp.java]\ncommand = \"jdtls\"\n\n[lsp.zig]\ncommand = \"zls\"\n",
+        )
+        .unwrap();
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut app = App::new_with_config(
+            dir.clone(),
+            &[py_file],
+            tx,
+            Some(cfg_path.clone()),
+        )
+        .unwrap();
+
+        // Opening main.py immediately saw [lsp.python] enabled = false
+        assert!(app
+            .lsp
+            .detailed_info(velix_core::LanguageId::Python)
+            .contains("disabled in config"));
+
+        // Saving via :theme must preserve all [lsp.*] entries in config.toml
+        for ch in ":theme gruvbox".chars() {
+            app.handle_crossterm_key(CtKeyEvent::new(CtKeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_crossterm_key(CtKeyEvent::new(CtKeyCode::Enter, KeyModifiers::NONE));
+
+        let reloaded = Config::load(&cfg_path).unwrap();
+        assert_eq!(reloaded.theme, "gruvbox");
+        assert!(!reloaded.lsp["python"].enabled);
+        assert_eq!(reloaded.lsp["java"].command.as_deref(), Some("jdtls"));
+        assert_eq!(reloaded.lsp["zig"].command.as_deref(), Some("zls"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

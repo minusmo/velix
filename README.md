@@ -15,25 +15,41 @@
   - 모든 Vim 연산자가 현재 활성화된 **모든 다중 커서**에 동시에 단일 `Transaction`으로 실행
   - `Normal`, `Insert`, `Visual`, `VisualLine`, `VisualBlock`(블록 선택을 다중 커서로 매핑해 `I`/`A` 동시 입력 지원), `Replace`, `Command`, `Search`, `MultiCursorRegex` 모드
   - `.`(Dot Repeat), 다중 커서 대응 레지스터(`""`, `"0`, `"a`-`"z`, `"_`), 시스템 클립보드(`"+`, `"*`), 매크로(`q`/`@`), 마크(`m`/`'`/`` ` ``), Ex 명령(`:w`, `:q`, `:wq`, `:e`, `:%s/pat/rep/g`, `:set`, `:theme`, `:lsp`), Which-Key 힌트
-- **`velix-lsp`**: 설정 없는 내장 비동기 LSP 클라이언트
+- **`velix-lsp`**: 설정 없는 내장 비동기 LSP 클라이언트 (+ `config.toml` 오버라이드)
   - `tokio` 기반 stdio JSON-RPC 2.0 (`Content-Length` 프레이밍)
-  - 언어별 서버 자동 탐지 (`rust-analyzer`, `pyright-langserver`/`pylsp`, `typescript-language-server`, `gopls`, `clangd`, `vscode-json-language-server`, `taplo`)
+  - 언어별 서버 자동 탐지 (`rust-analyzer`, `ty`/`pyrefly`/`basedpyright-langserver`/`pyright-langserver`/`pylsp`, `typescript-language-server`/`vtsls`, `gopls`, `clangd`, `jdtls`, `zls`, `vscode-json-language-server`, `taplo`) 및 `~/.config/velix/config.toml`의 `[lsp.<lang>]`로 서버·인자·활성화 여부 직접 지정 가능
   - `publishDiagnostics`, `hover`, `definition`, `references`, `completion` 지원
 - **`velix-term`**: `ratatui` + `crossterm` 기반 TUI 바이너리 (`velix`)
   - `nucleo-matcher`(Helix의 퍼지 매처) + `ignore` 기반 파일 피커 / 버퍼 피커 / 실시간 전역 Grep / AST 심볼 피커 / 진단 피커 + 실시간 미리보기
   - 수직/수평 화면 분할(`<C-w>v`, `<C-w>s`, `<C-w>h/j/k/l`, `<C-w>q`), Which-Key 팝업, 인라인 진단 가상 텍스트, 5종 True-Color 테마(기본: `monochrome`, 외 `catppuccin`, `tokyonight`, `gruvbox`, `helix`)
 
-> **알파 버전 (0.1.0-alpha.8)** — 아직 안정 버전이 아닙니다. 버전 관리 중인 파일에서 사용하기를 권장하며, 미지원 기능은 [CHANGELOG의 알려진 제한](CHANGELOG.md#알려진-제한)을 확인하세요.
+> **알파 버전 (0.1.0-alpha.9)** — 아직 안정 버전이 아닙니다. 버전 관리 중인 파일에서 사용하기를 권장하며, 미지원 기능은 [CHANGELOG의 알려진 제한](CHANGELOG.md#알려진-제한)을 확인하세요.
 
 ## 설치
 
 **소스에서 설치** (macOS / Linux — Rust와 C 컴파일러 필요)
 
 ```bash
-cargo install --locked --git https://github.com/minusmo/velix --tag v0.1.0-alpha.8 velix-term
+cargo install --locked --git https://github.com/minusmo/velix --tag v0.1.0-alpha.9 velix-term
 ```
 
 `velix`를 처음 실행하면 `~/.config/velix/config.toml` (또는 `$XDG_CONFIG_HOME/velix/config.toml`)이 없을 때 기본 설정 파일이 자동으로 생성됩니다. 에디터를 열지 않고 미리 생성하려면 `velix --init-config`를 실행하면 됩니다.
+
+### LSP 서버 선택 (`~/.config/velix/config.toml`)
+
+기본적으로 언어별 후보 중 `PATH`에 설치된 서버를 자동 실행하지만, `[lsp.<언어>]` 섹션에서 원하는 서버를 직접 지정할 수 있습니다. `args`를 생략하면 내장 프리셋(`ty` → `["server"]`, `pyrefly` → `["lsp"]`, `jdtls`/`zls` → `[]` 등)이 자동 적용됩니다.
+
+```toml
+[lsp.python]
+command = "ty"          # 또는 "pyrefly", "basedpyright", "pyright", "pylsp"
+
+[lsp.java]
+command = "jdtls"
+# args = ["-data", "/path/to/workspace"]
+
+[lsp.zig]
+command = "zls"
+```
 
 ## 빌드 및 실행
 

@@ -18,6 +18,8 @@ pub enum LanguageId {
     Go,
     C,
     Toml,
+    Java,
+    Zig,
     PlainText,
 }
 
@@ -31,7 +33,25 @@ impl LanguageId {
             Some("go") => Self::Go,
             Some("c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx") => Self::C,
             Some("toml") => Self::Toml,
+            Some("java") => Self::Java,
+            Some("zig" | "zon") => Self::Zig,
             _ => Self::PlainText,
+        }
+    }
+
+    /// Parse a language key used in `config.toml` (e.g. `[lsp.python]`, `[lsp.java]`, `[lsp.zig]`).
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "rust" | "rs" => Some(Self::Rust),
+            "python" | "py" => Some(Self::Python),
+            "javascript" | "js" | "typescript" | "ts" => Some(Self::JavaScript),
+            "json" => Some(Self::Json),
+            "go" | "golang" => Some(Self::Go),
+            "c" | "cpp" | "c++" => Some(Self::C),
+            "toml" => Some(Self::Toml),
+            "java" => Some(Self::Java),
+            "zig" => Some(Self::Zig),
+            _ => None,
         }
     }
 
@@ -44,6 +64,8 @@ impl LanguageId {
             Self::Go => "go",
             Self::C => "c",
             Self::Toml => "toml",
+            Self::Java => "java",
+            Self::Zig => "zig",
             Self::PlainText => "text",
         }
     }
@@ -95,7 +117,7 @@ impl LanguageId {
                 tree_sitter_toml_ng::LANGUAGE.into(),
                 tree_sitter_toml_ng::HIGHLIGHTS_QUERY,
             )),
-            Self::PlainText => None,
+            Self::Java | Self::Zig | Self::PlainText => None,
         }
     }
 }
@@ -574,5 +596,22 @@ mod tests {
         let syms = syntax.document_symbols(&rope);
         assert_eq!(syms.len(), 1);
         assert_eq!(syms[0].name, "add");
+    }
+
+    #[test]
+    fn language_id_from_path_and_name_handles_java_zig_and_aliases() {
+        assert_eq!(LanguageId::from_path(Path::new("Main.java")), LanguageId::Java);
+        assert_eq!(LanguageId::from_path(Path::new("src/main.zig")), LanguageId::Zig);
+        assert_eq!(LanguageId::from_path(Path::new("build.zig.zon")), LanguageId::Zig);
+        assert_eq!(LanguageId::Java.lsp_language_id_for_path(Path::new("Main.java")), "java");
+        assert_eq!(LanguageId::Zig.lsp_language_id_for_path(Path::new("main.zig")), "zig");
+
+        assert_eq!(LanguageId::from_name("python"), Some(LanguageId::Python));
+        assert_eq!(LanguageId::from_name("Py"), Some(LanguageId::Python));
+        assert_eq!(LanguageId::from_name("java"), Some(LanguageId::Java));
+        assert_eq!(LanguageId::from_name("zig"), Some(LanguageId::Zig));
+        assert_eq!(LanguageId::from_name("typescript"), Some(LanguageId::JavaScript));
+        assert_eq!(LanguageId::from_name("cpp"), Some(LanguageId::C));
+        assert_eq!(LanguageId::from_name("unknown"), None);
     }
 }

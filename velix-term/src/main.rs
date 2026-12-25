@@ -79,13 +79,10 @@ async fn main() -> Result<()> {
 
     let root_dir = std::env::current_dir()?;
     let (lsp_tx, mut lsp_rx) = mpsc::unbounded_channel::<LspEvent>();
-    let mut app = App::new(root_dir, &files, lsp_tx)?;
+    let mut app = App::new_with_config(root_dir, &files, lsp_tx, config::default_config_path())?;
     app.vim
         .registers
         .set_clipboard(Box::new(SystemClipboard::default()));
-    if let Some(config_path) = config::default_config_path() {
-        app.load_config(config_path);
-    }
 
     // Ensure terminal is ALWAYS restored even on panic
     let orig_hook = std::panic::take_hook();
