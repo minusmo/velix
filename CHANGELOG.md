@@ -2,6 +2,18 @@
 
 이 프로젝트의 주요 변경 사항을 기록합니다. 버전은 [Semantic Versioning](https://semver.org/lang/ko/)을 따릅니다.
 
+## [0.1.0-alpha.7] - 2026-12-25
+
+### 수정
+
+- **LSP `go-to-definition`(`gd`) 및 프로토콜 전반 수정**
+  - 서버→클라이언트 요청(`workspace/configuration`, `client/registerCapability`, `window/workDoneProgress/create`, `workspace/workspaceFolders`)에 즉시 응답하도록 수정해 언어 서버가 초기화·인덱싱 중 멈추던 문제 해결
+  - 열린 파일 기준 상위 디렉터리에서 프로젝트 루트(`Cargo.toml` 최상위 워크스페이스, `go.work`/`go.mod`, `tsconfig.json`/`package.json`, `pyproject.toml`, `compile_commands.json`, `.git`)를 자동 탐지하고 `workspaceFolders`와 `textDocument.definition`(`linkSupport`)·`references`·`synchronization` capabilities 선언 추가
+  - `.ts`/`.tsx`/`.jsx`/`.cpp` 파일에 정확한 LSP `languageId`(`typescript`, `typescriptreact`, `javascriptreact`, `cpp`) 전송
+  - `Content-Length` 헤더 대소문자 무시 파싱, 요청 FIFO 순서 보장, JSON-RPC 에러 및 서버 종료 시 stderr 내용 상태바/`:lsp` 표시
+  - 경로 정규화(심볼릭 링크·`./`/`..`), UTF-16 위치 변환, `:w <새파일>`·`gd` 시 `didOpen` 보장, `:bd` 시 `didClose` 전송, 복수 정의 결과 피커 표시 및 같은 파일 내 정의 이동 시 스크롤 보존
+  - 후보 언어 서버에 `basedpyright-langserver`, `vtsls` 추가
+
 ## [0.1.0-alpha.6] - 2026-12-25
 
 ### 추가
@@ -114,6 +126,7 @@
 - TypeScript 파일은 JavaScript 문법으로 강조합니다.
 - 사전 빌드 바이너리는 macOS(Apple Silicon)만 제공합니다. Linux와 Windows에서는 테스트하지 않았습니다.
 
+[0.1.0-alpha.7]: https://github.com/minusmo/velix/compare/v0.1.0-alpha.6...v0.1.0-alpha.7
 [0.1.0-alpha.6]: https://github.com/minusmo/velix/compare/v0.1.0-alpha.5...v0.1.0-alpha.6
 [0.1.0-alpha.5]: https://github.com/minusmo/velix/compare/v0.1.0-alpha.4...v0.1.0-alpha.5
 [0.1.0-alpha.4]: https://github.com/minusmo/velix/compare/v0.1.0-alpha.3...v0.1.0-alpha.4

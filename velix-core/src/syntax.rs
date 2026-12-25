@@ -26,10 +26,10 @@ impl LanguageId {
         match path.extension().and_then(|e| e.to_str()) {
             Some("rs") => Self::Rust,
             Some("py" | "pyi") => Self::Python,
-            Some("js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx") => Self::JavaScript,
+            Some("js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts") => Self::JavaScript,
             Some("json" | "jsonc") => Self::Json,
             Some("go") => Self::Go,
-            Some("c" | "h") => Self::C,
+            Some("c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx") => Self::C,
             Some("toml") => Self::Toml,
             _ => Self::PlainText,
         }
@@ -50,6 +50,19 @@ impl LanguageId {
 
     pub fn lsp_language_id(&self) -> &'static str {
         self.name()
+    }
+
+    /// Exact LSP `TextDocumentItem.languageId` for `path` (e.g. `"typescript"`, `"typescriptreact"`,
+    /// `"javascriptreact"`, `"cpp"`), so servers like `typescript-language-server` and `clangd`
+    /// parse files with the right language mode.
+    pub fn lsp_language_id_for_path(&self, path: &Path) -> &'static str {
+        match path.extension().and_then(|e| e.to_str()) {
+            Some("ts" | "mts" | "cts") => "typescript",
+            Some("tsx") => "typescriptreact",
+            Some("jsx") => "javascriptreact",
+            Some("cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx") => "cpp",
+            _ => self.lsp_language_id(),
+        }
     }
 
     fn ts_language_and_query(&self) -> Option<(Language, &'static str)> {

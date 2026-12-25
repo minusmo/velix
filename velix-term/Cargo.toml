@@ -12,6 +12,7 @@ anyhow.workspace = true
 velix-core.workspace = true
 velix-vim.workspace = true
 velix-lsp.workspace = true
+ropey.workspace = true
 arboard.workspace = true
 ratatui.workspace = true
 crossterm.workspace = true

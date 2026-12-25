@@ -28,12 +28,14 @@ pub async fn read_message<R: AsyncBufRead + Unpin>(reader: &mut R) -> Result<Opt
         if trimmed.is_empty() {
             break;
         }
-        if let Some(val) = trimmed.strip_prefix("Content-Length:") {
-            content_length = Some(
-                val.trim()
-                    .parse::<usize>()
-                    .map_err(|e| anyhow!("invalid Content-Length header: {e}"))?,
-            );
+        if let Some((name, val)) = trimmed.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                content_length = Some(
+                    val.trim()
+                        .parse::<usize>()
+                        .map_err(|e| anyhow!("invalid Content-Length header: {e}"))?,
+                );
+            }
         }
     }
 

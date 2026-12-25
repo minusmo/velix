@@ -225,11 +225,7 @@ impl App {
     }
 
     pub fn open_or_find_doc(&mut self, path: &Path) -> Result<DocumentId> {
-        let abs = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            self.root_dir.join(path)
-        };
+        let abs = normalize_path(path, &self.root_dir);
         if let Some(existing) = self
             .documents
             .iter()
@@ -249,26 +245,33 @@ impl App {
         self.documents.push(doc);
 
         // Auto-start LSP server for this language if installed
-        if let Some(client) = self.lsp.ensure_client(lang) {
-            client.did_open(&abs, lang.lsp_language_id(), version, &text);
+        if let Some(client) = self.lsp.ensure_client(lang, Some(&abs)) {
+            client.did_open(&abs, lang.lsp_language_id_for_path(&abs), version, &text);
         }
         Ok(id)
     }
 
-    pub fn open_in_active_pane(&mut self, path: &Path, line: Option<usize>, col: Option<usize>) {
+    pub fn open_in_active_pane(&mut self, path: &Path, line: Option<usize>, utf16_col: Option<usize>) {
         match self.open_or_find_doc(path) {
             Ok(doc_id) => {
+                let switched = self.panes[self.active_pane].doc_id != doc_id;
                 self.panes[self.active_pane].doc_id = doc_id;
-                self.panes[self.active_pane].scroll_row = 0;
-                self.panes[self.active_pane].scroll_col = 0;
+                if switched {
+                    self.panes[self.active_pane].scroll_row = 0;
+                    self.panes[self.active_pane].scroll_col = 0;
+                }
                 if let Some(target_line) = line {
                     if let Some(doc) = self.doc_by_id_mut(doc_id) {
-                        let total = movement::effective_line_count(doc.text.slice(..));
+                        let slice = doc.text.slice(..);
+                        let total = movement::effective_line_count(slice);
                         let l = target_line.min(total.saturating_sub(1));
                         let ls = doc.text.line_to_char(l);
-                        let llen = movement::line_len_no_newline(doc.text.slice(..), l);
-                        let c = col.unwrap_or(0).min(llen.saturating_sub(1));
-                        doc.selection = Selection::point(ls + c);
+                        let llen = movement::line_len_no_newline(slice, l);
+                        let char_col = utf16_col
+                            .map(|u16_c| utf16_col_to_char(slice.line(l), u16_c))
+                            .unwrap_or(0)
+                            .min(llen.saturating_sub(1));
+                        doc.selection = Selection::point(ls + char_col);
                     }
                 }
                 self.ensure_cursor_visible(self.active_pane);
@@ -697,14 +700,7 @@ impl App {
             EditorEffect::NextDiagnostic => self.jump_diagnostic(true),
             EditorEffect::PrevDiagnostic => self.jump_diagnostic(false),
             EditorEffect::Save { path, quit, force } => {
-                let path_override = path.map(|p| {
-                    let pb = PathBuf::from(p);
-                    if pb.is_absolute() {
-                        pb
-                    } else {
-                        self.root_dir.join(pb)
-                    }
-                });
+                let path_override = path.map(|p| normalize_path(Path::new(&p), &self.root_dir));
                 let other_path = path_override
                     .as_deref()
                     .filter(|&target| self.active_doc().path.as_deref() != Some(target));
@@ -724,12 +720,24 @@ impl App {
                 let save_res = self.active_doc_mut().save(path_override);
                 match save_res {
                     Ok(saved_path) => {
-                        let lang = self.active_doc().language;
-                        let text = self.active_doc().text.to_string();
-                        if let Some(client) = self.lsp.get(lang) {
-                            client.did_save(&saved_path, &text);
+                        let canonical = normalize_path(&saved_path, &self.root_dir);
+                        self.active_doc_mut().path = Some(canonical.clone());
+                        let (lang, version, text) = {
+                            let doc = self.active_doc();
+                            (doc.language, doc.version, doc.text.to_string())
+                        };
+                        if let Some(client) = self.lsp.ensure_client(lang, Some(&canonical)) {
+                            if !client.is_open(&canonical) {
+                                client.did_open(
+                                    &canonical,
+                                    lang.lsp_language_id_for_path(&canonical),
+                                    version,
+                                    &text,
+                                );
+                            }
+                            client.did_save(&canonical, &text);
                         }
-                        self.status_message = format!("Written {}", saved_path.display());
+                        self.status_message = format!("Written {}", canonical.display());
                         if quit {
                             match self.documents.iter().find(|d| d.is_modified()) {
                                 Some(unsaved) => {
@@ -775,6 +783,14 @@ impl App {
                 if !force && self.active_doc().is_modified() {
                     self.fail("Buffer has unsaved changes (use :bd! to force)");
                     return;
+                }
+                let closed = self
+                    .doc_by_id(id)
+                    .and_then(|d| d.path.clone().map(|p| (d.language, p)));
+                if let Some((lang, path)) = closed {
+                    if let Some(client) = self.lsp.get(lang) {
+                        client.did_close(&path);
+                    }
                 }
                 self.documents.retain(|d| d.id != id);
                 let fallback = self.documents[0].id;
@@ -928,20 +944,40 @@ impl App {
     where
         F: FnOnce(&velix_lsp::LspClient, &Path, usize, usize),
     {
-        let doc = self.active_doc();
-        let Some(path) = doc.path.clone() else {
-            self.status_message = "LSP requires a saved file on disk".into();
-            return;
+        let (path, lang, version, text, line, utf16_col) = {
+            let doc = self.active_doc();
+            let Some(path) = doc.path.clone() else {
+                self.status_message = "LSP requires a saved file on disk".into();
+                return;
+            };
+            let slice = doc.text.slice(..);
+            let pos = if self.vim.mode == Mode::Insert {
+                doc.selection.primary().head.min(doc.text.len_chars())
+            } else {
+                doc.selection.primary().cursor(slice)
+            };
+            let line = if doc.text.len_chars() == 0 {
+                0
+            } else {
+                doc.text.char_to_line(pos.min(doc.text.len_chars() - 1))
+            };
+            let char_col = pos.saturating_sub(doc.text.line_to_char(line));
+            let utf16_col = if line < doc.text.len_lines() {
+                char_col_to_utf16(slice.line(line), char_col)
+            } else {
+                0
+            };
+            (path, doc.language, doc.version, doc.text.to_string(), line, utf16_col)
         };
-        let lang = doc.language;
-        let pos = doc.selection.primary().cursor(doc.text.slice(..));
-        let line = doc
-            .text
-            .char_to_line(pos.min(doc.text.len_chars().saturating_sub(1)));
-        let col = pos.saturating_sub(doc.text.line_to_char(line));
 
-        if let Some(client) = self.lsp.get(lang) {
-            f(client, &path, line, col);
+        if let Some(client) = self.lsp.ensure_client(lang, Some(&path)) {
+            if !client.is_open(&path) {
+                client.did_open(&path, lang.lsp_language_id_for_path(&path), version, &text);
+            }
+            if !client.initialized {
+                self.status_message = format!("LSP: waiting for {}…", client.server_name);
+            }
+            f(client, &path, line, utf16_col);
         } else {
             self.status_message = self.lsp.detailed_info(lang);
         }
@@ -972,10 +1008,10 @@ impl App {
                 .cloned()
         };
         if let Some(d) = target {
-            let ls = doc
-                .text
-                .line_to_char(d.start_line.min(doc.text.len_lines().saturating_sub(1)));
-            doc.selection = Selection::point(ls + d.start_col);
+            let line = d.start_line.min(doc.text.len_lines().saturating_sub(1));
+            let ls = doc.text.line_to_char(line);
+            let char_col = utf16_col_to_char(doc.text.slice(..).line(line), d.start_col);
+            doc.selection = Selection::point(ls + char_col);
             self.status_message = format!("Ln {}: {}", d.start_line + 1, d.message);
         }
     }
@@ -1234,45 +1270,37 @@ impl App {
                 self.status_message = format!("LSP ready: {server_name} ({})", language.name());
             }
             LspEvent::Diagnostics { path, diagnostics } => {
+                let norm = normalize_path(&path, &self.root_dir);
                 for doc in &mut self.documents {
-                    if doc.path.as_deref() == Some(path.as_path()) {
-                        doc.diagnostics = diagnostics.clone();
+                    if let Some(dp) = &doc.path {
+                        if dp == &norm || normalize_path(dp, &self.root_dir) == norm {
+                            doc.diagnostics = diagnostics.clone();
+                        }
                     }
                 }
             }
             LspEvent::HoverResult { text } => {
                 self.hover_popup = Some(text);
             }
-            LspEvent::DefinitionResult { path, line, col } => {
-                self.open_in_active_pane(&path, Some(line), Some(col));
+            LspEvent::DefinitionResult { locations } => {
+                if locations.len() == 1 {
+                    let (path, line, col) = &locations[0];
+                    self.open_in_active_pane(path, Some(*line), Some(*col));
+                    let rel = path
+                        .strip_prefix(&self.root_dir)
+                        .unwrap_or(path)
+                        .display()
+                        .to_string();
+                    self.status_message = format!("Definition: {rel}:{}:{}", line + 1, col + 1);
+                } else if !locations.is_empty() {
+                    self.open_locations_picker(locations);
+                }
             }
             LspEvent::ReferencesResult { locations } => {
                 if locations.is_empty() {
                     self.status_message = "LSP: no references found".into();
                 } else {
-                    let items: Vec<PickerItem> = locations
-                        .into_iter()
-                        .map(|(path, line, col)| {
-                            let rel = path
-                                .strip_prefix(&self.root_dir)
-                                .unwrap_or(&path)
-                                .display()
-                                .to_string();
-                            PickerItem {
-                                label: format!("{rel}:{}:{}", line + 1, col + 1),
-                                detail: None,
-                                target: PickerTarget::File {
-                                    path,
-                                    line: Some(line),
-                                },
-                            }
-                        })
-                        .collect();
-                    let mut p = PickerState::grep(self.root_dir.clone());
-                    p.all_items = items;
-                    p.filtered_indices = (0..p.all_items.len()).collect();
-                    p.refresh_preview();
-                    self.picker = Some(p);
+                    self.open_locations_picker(locations);
                 }
             }
             LspEvent::CompletionResult { items } => {
@@ -1285,9 +1313,16 @@ impl App {
             LspEvent::Exited {
                 language,
                 server_name,
+                detail,
             } => {
-                self.lsp.mark_exited(language, &server_name);
-                self.status_message = format!("LSP: {server_name} exited ({})", language.name());
+                self.lsp
+                    .mark_exited(language, &server_name, detail.as_deref());
+                self.status_message = match detail {
+                    Some(d) if !d.is_empty() => {
+                        format!("LSP: {server_name} exited ({}): {d}", language.name())
+                    }
+                    _ => format!("LSP: {server_name} exited ({})", language.name()),
+                };
             }
             LspEvent::Status(s) => {
                 self.status_message = s;
@@ -1295,9 +1330,83 @@ impl App {
         }
     }
 
+    fn open_locations_picker(&mut self, locations: Vec<(PathBuf, usize, usize)>) {
+        let items: Vec<PickerItem> = locations
+            .into_iter()
+            .map(|(path, line, col)| {
+                let rel = path
+                    .strip_prefix(&self.root_dir)
+                    .unwrap_or(&path)
+                    .display()
+                    .to_string();
+                PickerItem {
+                    label: format!("{rel}:{}:{}", line + 1, col + 1),
+                    detail: None,
+                    target: PickerTarget::File {
+                        path,
+                        line: Some(line),
+                    },
+                }
+            })
+            .collect();
+        let mut p = PickerState::grep(self.root_dir.clone());
+        p.all_items = items;
+        p.filtered_indices = (0..p.all_items.len()).collect();
+        p.refresh_preview();
+        self.picker = Some(p);
+    }
+
     pub fn mode(&self) -> Mode {
         self.vim.mode
     }
+}
+
+/// Resolve `path` relative to `root_dir`, canonicalizing existing paths (symlinks / `.` / `..`)
+/// so buffer paths match URIs returned by language servers.
+fn normalize_path(path: &Path, root_dir: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        root_dir.join(path)
+    };
+    if let Ok(canon) = std::fs::canonicalize(&abs) {
+        return canon;
+    }
+    let mut out = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Convert a 0-based Unicode char column on `line` to an LSP UTF-16 code-unit offset.
+fn char_col_to_utf16(line: ropey::RopeSlice, char_col: usize) -> usize {
+    let limit = char_col.min(line.len_chars());
+    line.chars().take(limit).map(|c| c.len_utf16()).sum()
+}
+
+/// Convert an LSP UTF-16 code-unit offset on `line` back to a 0-based Unicode char column.
+fn utf16_col_to_char(line: ropey::RopeSlice, utf16_col: usize) -> usize {
+    let mut units = 0usize;
+    let mut chars = 0usize;
+    for c in line.chars() {
+        if movement::is_line_break(c) {
+            break;
+        }
+        let w = c.len_utf16();
+        if units + w > utf16_col {
+            break;
+        }
+        units += w;
+        chars += 1;
+    }
+    chars
 }
 
 /// Like `App::doc_by_id_mut`, but leaves the rest of `App` free to borrow.
@@ -1829,5 +1938,37 @@ mod tests {
         assert!(!restarted.options.number);
         assert_eq!(restarted.vim.tabstop, 2);
         assert_eq!(restarted.options.scrolloff, 8);
+    }
+
+    #[test]
+    fn lsp_definition_jumps_with_utf16_columns_and_opens_picker_for_multiple() {
+        let mut f = Fixture::new(
+            "lsp-def-jump",
+            &[("a.txt", "let s = \"🚀한글\"; fn target() {}\n")],
+        );
+        let file = normalize_path(&f.dir.join("a.txt"), &f.dir);
+        let line_slice = f.app.active_doc().text.slice(..).line(0);
+        // "let s = \"🚀한글\"; fn " -> '🚀' is 2 UTF-16 code units, 1 char.
+        let target_char = "let s = \"🚀한글\"; fn ".chars().count();
+        let target_utf16 = char_col_to_utf16(line_slice, target_char);
+        assert_eq!(target_utf16, target_char + 1);
+        assert_eq!(utf16_col_to_char(line_slice, target_utf16), target_char);
+
+        // Single definition jumps directly to the exact char column of `target`
+        f.app.handle_lsp_event(LspEvent::DefinitionResult {
+            locations: vec![(file.clone(), 0, target_utf16)],
+        });
+        assert_eq!(
+            f.app.active_doc().selection.primary().head,
+            target_char
+        );
+        assert!(f.app.picker.is_none());
+
+        // Multiple definitions open the picker
+        f.app.handle_lsp_event(LspEvent::DefinitionResult {
+            locations: vec![(file.clone(), 0, 0), (file, 0, target_utf16)],
+        });
+        assert!(f.app.picker.is_some());
+        assert_eq!(f.app.picker.as_ref().unwrap().all_items.len(), 2);
     }
 }

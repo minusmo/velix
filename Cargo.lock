@@ -1454,7 +1454,7 @@ checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
 
 [[package]]
 name = "velix-core"
-version = "0.1.0-alpha.6"
+version = "0.1.0-alpha.7"
 dependencies = [
  "anyhow",
  "regex",
@@ -1475,7 +1475,7 @@ dependencies = [
 
 [[package]]
 name = "velix-lsp"
-version = "0.1.0-alpha.6"
+version = "0.1.0-alpha.7"
 dependencies = [
  "anyhow",
  "serde_json",
@@ -1486,7 +1486,7 @@ dependencies = [
 
 [[package]]
 name = "velix-term"
-version = "0.1.0-alpha.6"
+version = "0.1.0-alpha.7"
 dependencies = [
  "anyhow",
  "arboard",
@@ -1495,6 +1495,7 @@ dependencies = [
  "ignore",
  "nucleo-matcher",
  "ratatui",
+ "ropey",
  "serde",
  "tokio",
  "toml",
@@ -1505,7 +1506,7 @@ dependencies = [
 
 [[package]]
 name = "velix-vim"
-version = "0.1.0-alpha.6"
+version = "0.1.0-alpha.7"
 dependencies = [
  "regex",
  "smallvec",
