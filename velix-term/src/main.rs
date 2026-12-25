@@ -1,5 +1,6 @@
 mod app;
 mod clipboard;
+mod config;
 mod picker;
 mod theme;
 mod ui;
@@ -69,6 +70,9 @@ async fn main() -> Result<()> {
     app.vim
         .registers
         .set_clipboard(Box::new(SystemClipboard::default()));
+    if let Some(config_path) = config::default_config_path() {
+        app.load_config(config_path);
+    }
 
     // Ensure terminal is ALWAYS restored even on panic
     let orig_hook = std::panic::take_hook();

@@ -794,7 +794,7 @@ fn render_help_modal(frame: &mut Frame, app: &App, area: Rect) {
         Line::from("  v / V / <C-v>          Visual, Visual-Line, Visual-Block (multi-cursor block I/A)"),
         Line::from("  J / gJ                 Join selected lines (or 3J) with a space / as they are"),
         Line::from("  \"a..\"z / m<x> / '<x>   Multi-cursor registers & ChangeSet-tracked marks"),
-        Line::from("  \"+y / \"+p              System clipboard (:set clipboard=unnamedplus for plain y/p)"),
+        Line::from("  y / p (\"+y / \"+p)      System clipboard synced by default (:set clipboard= to disable)"),
         Line::from("  qa..q / @a / @@        Record / play / replay a macro (3@a; Ctrl-C interrupts)"),
         Line::from(""),
         Line::from(Span::styled("Helix Native Multi-Cursor & Tree-sitter Superpowers:", Style::default().fg(app.theme.syn_function).add_modifier(Modifier::BOLD))),

@@ -55,13 +55,23 @@ pub trait Clipboard {
     fn set(&mut self, text: &str) -> Result<(), String>;
 }
 
-#[derive(Default)]
 pub struct Registers {
     map: HashMap<char, RegisterContent>,
     clipboard: Option<Box<dyn Clipboard>>,
-    /// `:set clipboard=unnamedplus`: use the clipboard when no register is given.
+    /// `:set clipboard=unnamedplus`: use the clipboard when no register is given (enabled by default).
     pub unnamed_clipboard: bool,
     clipboard_error: Option<String>,
+}
+
+impl Default for Registers {
+    fn default() -> Self {
+        Self {
+            map: HashMap::new(),
+            clipboard: None,
+            unnamed_clipboard: true,
+            clipboard_error: None,
+        }
+    }
 }
 
 impl Registers {
@@ -71,6 +81,11 @@ impl Registers {
 
     pub fn set_clipboard(&mut self, clipboard: Box<dyn Clipboard>) {
         self.clipboard = Some(clipboard);
+    }
+
+    /// Whether accessing `reg` interacts with the system clipboard.
+    pub fn targets_clipboard(&self, reg: Option<char>) -> bool {
+        self.clipboard.is_some() && self.target(reg) == '+'
     }
 
     /// The latest clipboard failure that has not been reported yet.
@@ -145,7 +160,9 @@ impl Registers {
         if target == '+' {
             if let Some(clipboard) = &mut self.clipboard {
                 match clipboard.get() {
-                    Ok(text) => return self.clipboard_content(text?.replace("\r\n", "\n")),
+                    Ok(text) => {
+                        return self.clipboard_content(text?.replace("\r\n", "\n").replace('\r', "\n"))
+                    }
                     Err(e) => self.clipboard_error = Some(e),
                 }
             }

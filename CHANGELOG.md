@@ -2,6 +2,24 @@
 
 이 프로젝트의 주요 변경 사항을 기록합니다. 버전은 [Semantic Versioning](https://semver.org/lang/ko/)을 따릅니다.
 
+## [0.1.0-alpha.6] - 2026-12-25
+
+### 추가
+
+- 설정 파일 영구 저장(`$XDG_CONFIG_HOME/velix/config.toml` 또는 `~/.config/velix/config.toml`): 실행 시 자동 로드되며 `:set`(`clipboard`, `number`, `relativenumber`, `diagnostics`, `tabstop`, `scrolloff`)과 `:theme` 변경 사항을 자동 저장합니다.
+- `:set scrolloff=N` (`:set so=N`) 및 `:set clipboard=none` 지원
+
+### 변경
+
+- `clipboard=unnamedplus`(시스템 클립보드 자동 동기화)를 기본값으로 활성화했습니다. 일반 `y`/`yy`/`p`가 바로 시스템 클립보드와 동기화되며, `:set clipboard=`로 해제할 수 있습니다.
+- 시스템 클립보드에 반영된 양크 시 상태바에 `(clipboard)`를 표시하고, 클립보드 연결 오류 시 1회 자동 재연결합니다.
+
+### 수정
+
+- `ropey`가 줄로 인식하는 Unicode 줄 구분자(`\u{2028}`, `\u{2029}`, `\u{000B}`, `\u{000C}`, `\u{0085}`, `\r`)가 포함된 텍스트에서 `J`/`gJ` 후 중간 줄바꿈이 남던 문제
+- Visual 모드의 `Y`가 선택된 전체 줄을 양크하지 않고 Normal `Y`로 동작하던 문제
+- 같은 줄에 여러 커서가 있을 때 `yy`가 같은 줄을 중복 양크하던 문제
+
 ## [0.1.0-alpha.5] - 2026-12-25
 
 ### 추가
@@ -89,7 +107,6 @@
 - 비주얼 모드에서 한 편집은 `.`으로 반복되지 않습니다.
 - `:wa`, `:qa`, `:wqa`가 없습니다. 버퍼별로 `:w`를 실행해야 합니다.
 - 스왑/복구 파일이 없습니다.
-- 설정 파일이 없어 `:set clipboard=unnamedplus`는 실행할 때마다 다시 입력해야 합니다.
 - 매크로는 피커 안에서 누른 키를 녹화하지 않으며, 재생 중 피커가 열리면 멈춥니다.
 - SSH로 접속한 서버에서는 `"+`가 사용자 컴퓨터의 클립보드에 닿지 않습니다 (OSC 52 미지원).
 - UTF-8이 아닌 파일은 열 수 없습니다.
@@ -97,6 +114,7 @@
 - TypeScript 파일은 JavaScript 문법으로 강조합니다.
 - 사전 빌드 바이너리는 macOS(Apple Silicon)만 제공합니다. Linux와 Windows에서는 테스트하지 않았습니다.
 
+[0.1.0-alpha.6]: https://github.com/minusmo/velix/compare/v0.1.0-alpha.5...v0.1.0-alpha.6
 [0.1.0-alpha.5]: https://github.com/minusmo/velix/compare/v0.1.0-alpha.4...v0.1.0-alpha.5
 [0.1.0-alpha.4]: https://github.com/minusmo/velix/compare/v0.1.0-alpha.3...v0.1.0-alpha.4
 [0.1.0-alpha.3]: https://github.com/minusmo/velix/compare/v0.1.0-alpha.2...v0.1.0-alpha.3

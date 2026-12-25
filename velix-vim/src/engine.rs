@@ -954,7 +954,7 @@ impl VimEngine {
                 if name == "clipboard" {
                     match value.as_deref() {
                         Some("unnamedplus" | "unnamed") => self.registers.unnamed_clipboard = true,
-                        Some("") => self.registers.unnamed_clipboard = false,
+                        Some("" | "none") => self.registers.unnamed_clipboard = false,
                         _ => {}
                     }
                 }
@@ -1279,6 +1279,12 @@ impl VimEngine {
                     return;
                 }
                 'y' => {
+                    self.apply_operator_visual(doc, Operator::Yank, effects);
+                    return;
+                }
+                'Y' => {
+                    self.expand_selection_to_lines(doc);
+                    self.mode = Mode::VisualLine;
                     self.apply_operator_visual(doc, Operator::Yank, effects);
                     return;
                 }
@@ -2410,7 +2416,7 @@ impl VimEngine {
         let total = movement::effective_line_count(slice);
         let len = slice.len_chars();
 
-        let ranges: Vec<(usize, usize)> = doc
+        let mut ranges: Vec<(usize, usize)> = doc
             .selection
             .iter()
             .map(|r| {
@@ -2429,6 +2435,8 @@ impl VimEngine {
                 (s, e)
             })
             .collect();
+        ranges.sort_unstable();
+        ranges.dedup();
 
         self.pending.clear();
         self.execute_repeatable_operator(doc, op, &ranges, true, reg, effects);
@@ -2500,14 +2508,16 @@ impl VimEngine {
 
         match op {
             Operator::Yank => {
+                let to_clipboard = self.registers.targets_clipboard(reg);
                 self.registers
                     .write(reg, RegisterContent::multi(yanked, linewise), true);
                 // Collapse selection to start of yanked ranges
                 let new_ranges: SmallVec<[Range; 1]> =
                     ranges.iter().map(|&(a, _)| Range::point(a)).collect();
                 doc.selection = Selection::new(new_ranges, 0);
+                let suffix = if to_clipboard { " (clipboard)" } else { "" };
                 effects.push(EditorEffect::StatusMessage(format!(
-                    "Yanked {} range(s)",
+                    "Yanked {} range(s){suffix}",
                     ranges.len()
                 )));
             }
@@ -3478,13 +3488,11 @@ mod tests {
     }
 
     #[test]
-    fn plain_yank_uses_the_clipboard_only_with_unnamedplus() {
+    fn plain_yank_uses_the_clipboard_by_default_and_can_be_disabled() {
         let (mut doc, mut vim, clip) = with_clipboard("ab\ncd\n");
         run(&mut vim, &mut doc, "yy");
-        assert_eq!(clip.text(), None);
-
-        run(&mut vim, &mut doc, ":set clipboard=unnamedplus<CR>yy");
         assert_eq!(clip.text().as_deref(), Some("ab\n"));
+
         clip.copy_elsewhere("new\n");
         run(&mut vim, &mut doc, "p");
         assert_eq!(doc.text.to_string(), "ab\nnew\ncd\n");
@@ -3493,6 +3501,35 @@ mod tests {
 
         run(&mut vim, &mut doc, ":set clipboard=<CR>dd");
         assert_eq!(clip.text().as_deref(), Some("new\n"));
+
+        run(&mut vim, &mut doc, ":set clipboard=unnamedplus<CR>yy");
+        assert_eq!(clip.text().as_deref(), Some("cd\n"));
+    }
+
+    #[test]
+    fn join_then_yank_syncs_joined_text_without_internal_linefeeds() {
+        let (mut doc, mut vim, clip) = with_clipboard("first\nsecond\nthird\n");
+        clip.copy_elsewhere("first\nsecond\nthird\n");
+        run(&mut vim, &mut doc, "ggVGJyy");
+        assert_eq!(doc.text.to_string(), "first second third\n");
+        assert_eq!(clip.text().as_deref(), Some("first second third\n"));
+
+        // Character-wise yank of the joined line has no linefeed at all.
+        run(&mut vim, &mut doc, "0y$");
+        assert_eq!(clip.text().as_deref(), Some("first second third"));
+    }
+
+    #[test]
+    fn join_removes_unicode_line_separators_and_visual_y_yanks_all_selected_lines() {
+        let (mut doc, mut vim, clip) = with_clipboard("hello\u{2028}world\u{2028}done\n");
+        run(&mut vim, &mut doc, "ggVGJ0y$");
+        assert_eq!(doc.text.to_string(), "hello world done\n");
+        assert_eq!(clip.text().as_deref(), Some("hello world done"));
+
+        let (mut doc, mut vim, clip) = with_clipboard("one\ntwo\nthree\n");
+        run(&mut vim, &mut doc, "vjY");
+        assert_eq!(vim.mode, Mode::Normal);
+        assert_eq!(clip.text().as_deref(), Some("one\ntwo\n"));
     }
 
     fn doc_with(text: &str) -> (Document, VimEngine) {

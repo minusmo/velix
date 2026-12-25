@@ -11,6 +11,7 @@ use velix_core::{
 use velix_lsp::{CompletionCandidate, LspEvent, LspManager};
 use velix_vim::{EditorEffect, KeyCode, KeyEvent, Mode, VimEngine, WindowDir};
 
+use crate::config::Config;
 use crate::picker::{PickerItem, PickerState, PickerTarget};
 use crate::theme::Theme;
 
@@ -80,6 +81,8 @@ pub struct App {
     pub help_popup: bool,
     pub status_message: String,
     pub should_quit: bool,
+    /// Optional path to `~/.config/velix/config.toml` for persisting `:set` / `:theme`.
+    config_path: Option<PathBuf>,
     /// Buffers whose current disk content could not be loaded, so it is not retried.
     unreadable: HashSet<DocumentId>,
     macro_frames: Vec<MacroFrame>,
@@ -114,6 +117,7 @@ impl App {
             help_popup: false,
             status_message: "Velix — Vim modal editing on a Helix engine (<Space>? for help)".into(),
             should_quit: false,
+            config_path: None,
             unreadable: HashSet::new(),
             macro_frames: Vec::new(),
             macro_active: false,
@@ -144,6 +148,52 @@ impl App {
             }
         }
         Ok(app)
+    }
+
+    /// Attach a config file path, loading and applying any persisted settings from it.
+    pub fn load_config(&mut self, path: PathBuf) {
+        match Config::load(&path) {
+            Ok(cfg) => {
+                if let Some(theme) = Theme::by_name(&cfg.theme) {
+                    self.theme = theme;
+                }
+                self.vim.registers.unnamed_clipboard = cfg.unnamed_clipboard();
+                self.options.number = cfg.number;
+                self.options.relativenumber = cfg.relativenumber;
+                self.options.inline_diagnostics = cfg.diagnostics;
+                self.options.scrolloff = cfg.scrolloff;
+                self.vim.tabstop = cfg.tabstop.clamp(1, 16);
+            }
+            Err(e) => {
+                self.status_message = format!("Config error ({}): {e}", path.display());
+            }
+        }
+        self.config_path = Some(path);
+    }
+
+    fn current_config(&self) -> Config {
+        Config {
+            theme: self.theme.name.to_string(),
+            clipboard: if self.vim.registers.unnamed_clipboard {
+                "unnamedplus".to_string()
+            } else {
+                String::new()
+            },
+            number: self.options.number,
+            relativenumber: self.options.relativenumber,
+            diagnostics: self.options.inline_diagnostics,
+            tabstop: self.vim.tabstop,
+            scrolloff: self.options.scrolloff,
+        }
+    }
+
+    fn persist_config(&mut self) {
+        let Some(path) = self.config_path.clone() else {
+            return;
+        };
+        if let Err(e) = self.current_config().save(&path) {
+            self.status_message = format!("Failed to save config ({}): {e}", path.display());
+        }
     }
 
     fn alloc_doc_id(&mut self) -> DocumentId {
@@ -782,36 +832,90 @@ impl App {
             EditorEffect::CenterView => self.align_view(0.5),
             EditorEffect::TopView => self.align_view(0.0),
             EditorEffect::BottomView => self.align_view(1.0),
-            EditorEffect::SetOption { name, value } => match name.as_str() {
-                "number" | "nu" => self.options.number = true,
-                "nonumber" | "nonu" => self.options.number = false,
-                "relativenumber" | "rnu" => self.options.relativenumber = true,
-                "norelativenumber" | "nornu" => self.options.relativenumber = false,
-                "diagnostics" => self.options.inline_diagnostics = true,
-                "nodiagnostics" => self.options.inline_diagnostics = false,
-                "clipboard" => {
-                    self.status_message = match value.as_deref() {
-                        None | Some("unnamedplus" | "unnamed" | "") => format!(
-                            "clipboard={}",
-                            if self.vim.registers.unnamed_clipboard { "unnamedplus" } else { "" }
-                        ),
-                        Some(v) => format!("Unknown clipboard value '{v}' (use unnamedplus)"),
-                    };
+            EditorEffect::SetOption { name, value } => {
+                let mut changed = false;
+                match name.as_str() {
+                    "number" | "nu" => {
+                        self.options.number = true;
+                        changed = true;
+                    }
+                    "nonumber" | "nonu" => {
+                        self.options.number = false;
+                        changed = true;
+                    }
+                    "relativenumber" | "rnu" => {
+                        self.options.relativenumber = true;
+                        changed = true;
+                    }
+                    "norelativenumber" | "nornu" => {
+                        self.options.relativenumber = false;
+                        changed = true;
+                    }
+                    "diagnostics" => {
+                        self.options.inline_diagnostics = true;
+                        changed = true;
+                    }
+                    "nodiagnostics" => {
+                        self.options.inline_diagnostics = false;
+                        changed = true;
+                    }
+                    "clipboard" => match value.as_deref() {
+                        None => {
+                            self.status_message = format!(
+                                "clipboard={}",
+                                if self.vim.registers.unnamed_clipboard {
+                                    "unnamedplus"
+                                } else {
+                                    ""
+                                }
+                            );
+                        }
+                        Some("unnamedplus" | "unnamed" | "" | "none") => {
+                            self.status_message = format!(
+                                "clipboard={}",
+                                if self.vim.registers.unnamed_clipboard {
+                                    "unnamedplus"
+                                } else {
+                                    ""
+                                }
+                            );
+                            changed = true;
+                        }
+                        Some(v) => {
+                            self.status_message = format!(
+                                "Unknown clipboard value '{v}' (use unnamedplus or empty)"
+                            );
+                        }
+                    },
+                    "tabstop" | "ts" => {
+                        if value.as_ref().and_then(|v| v.parse::<usize>().ok()).is_some() {
+                            changed = true;
+                        }
+                        self.status_message = format!("tabstop={}", self.vim.tabstop);
+                    }
+                    "scrolloff" | "so" => {
+                        if let Some(Ok(n)) = value.as_ref().map(|v| v.parse::<usize>()) {
+                            self.options.scrolloff = n.min(50);
+                            changed = true;
+                        }
+                        self.status_message = format!("scrolloff={}", self.options.scrolloff);
+                    }
+                    _ => {
+                        self.status_message = format!(
+                            "Option '{name}'{} not recognized",
+                            value.map(|v| format!("={v}")).unwrap_or_default()
+                        );
+                    }
                 }
-                "tabstop" | "ts" => {
-                    self.status_message = format!("tabstop={}", self.vim.tabstop);
+                if changed {
+                    self.persist_config();
                 }
-                _ => {
-                    self.status_message = format!(
-                        "Option '{name}'{} not recognized",
-                        value.map(|v| format!("={v}")).unwrap_or_default()
-                    );
-                }
-            },
+            }
             EditorEffect::SetTheme(name) => {
                 if let Some(t) = Theme::by_name(&name) {
                     self.status_message = format!("Theme switched to {}", t.name);
                     self.theme = t;
+                    self.persist_config();
                 } else {
                     self.status_message =
                         format!("Unknown theme '{name}'. Try: monochrome, catppuccin, tokyonight, gruvbox, helix");
@@ -1698,5 +1802,32 @@ mod tests {
         });
         f.keys("\n\x1bqj@aj.");
         assert_eq!(f.text(), "a.Println\nb.Println\nc.Println\n");
+    }
+
+    #[test]
+    fn options_and_theme_persist_across_restarts_via_config_toml() {
+        let mut f = Fixture::new("config-persist", &[("a.txt", "hello\n")]);
+        let cfg_path = f.dir.join("config/velix/config.toml");
+        f.app.load_config(cfg_path.clone());
+        assert!(f.app.vim.registers.unnamed_clipboard);
+        assert_eq!(f.app.theme.name, "monochrome");
+
+        f.keys(":set clipboard=\n:theme tokyonight\n:set nonumber\n:set tabstop=2\n:set scrolloff=8\n");
+        assert!(!f.app.vim.registers.unnamed_clipboard);
+        assert_eq!(f.app.theme.name, "tokyonight");
+        assert!(!f.app.options.number);
+        assert_eq!(f.app.vim.tabstop, 2);
+        assert_eq!(f.app.options.scrolloff, 8);
+        assert!(cfg_path.exists());
+
+        // Simulate restarting Velix with a fresh App loading the saved config.toml
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut restarted = App::new(f.dir.clone(), &[f.dir.join("a.txt")], tx).unwrap();
+        restarted.load_config(cfg_path);
+        assert!(!restarted.vim.registers.unnamed_clipboard);
+        assert_eq!(restarted.theme.name, "tokyonight");
+        assert!(!restarted.options.number);
+        assert_eq!(restarted.vim.tabstop, 2);
+        assert_eq!(restarted.options.scrolloff, 8);
     }
 }

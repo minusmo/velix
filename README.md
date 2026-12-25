@@ -23,14 +23,14 @@
   - `nucleo-matcher`(Helix의 퍼지 매처) + `ignore` 기반 파일 피커 / 버퍼 피커 / 실시간 전역 Grep / AST 심볼 피커 / 진단 피커 + 실시간 미리보기
   - 수직/수평 화면 분할(`<C-w>v`, `<C-w>s`, `<C-w>h/j/k/l`, `<C-w>q`), Which-Key 팝업, 인라인 진단 가상 텍스트, 5종 True-Color 테마(기본: `monochrome`, 외 `catppuccin`, `tokyonight`, `gruvbox`, `helix`)
 
-> **알파 버전 (0.1.0-alpha.5)** — 아직 안정 버전이 아닙니다. 버전 관리 중인 파일에서 사용하기를 권장하며, 미지원 기능은 [CHANGELOG의 알려진 제한](CHANGELOG.md#알려진-제한)을 확인하세요.
+> **알파 버전 (0.1.0-alpha.6)** — 아직 안정 버전이 아닙니다. 버전 관리 중인 파일에서 사용하기를 권장하며, 미지원 기능은 [CHANGELOG의 알려진 제한](CHANGELOG.md#알려진-제한)을 확인하세요.
 
 ## 설치
 
 **소스에서 설치** (macOS / Linux — Rust와 C 컴파일러 필요)
 
 ```bash
-cargo install --locked --git https://github.com/minusmo/velix --tag v0.1.0-alpha.5 velix-term
+cargo install --locked --git https://github.com/minusmo/velix --tag v0.1.0-alpha.6 velix-term
 ```
 
 ## 빌드 및 실행
@@ -53,9 +53,9 @@ cargo run --release -- [파일경로...]
 | `J` / `gJ` | 선택한 줄들을 한 줄로 합치기: 들여쓰기를 지우고 공백으로 연결 / 그대로 연결 (Normal 모드에서는 `3J`처럼 줄 수 지정) |
 | `u` / `<C-r>` / `.` | 그룹 Undo / Redo / Dot Repeat |
 | `/` / `?` / `n` / `N` / `*` / `#` | 정규식 검색 및 단어 검색 |
-| `"+y` / `"+p` | 시스템 클립보드로 복사 / 붙여넣기 (`:set clipboard=unnamedplus`이면 `y`/`p`도 사용) |
+| `y` / `p` (`"+y` / `"+p`) | 시스템 클립보드와 기본 동기화 (`clipboard=unnamedplus`, `:set clipboard=`로 해제, `~/.config/velix/config.toml`에 자동 저장) |
 | `qa` … `q` / `@a` / `@@` / `3@a` | 매크로 녹화 / 재생 / 마지막 매크로 재생 / 횟수 지정 (`qA`는 이어 쓰기, `<C-c>`로 중단) |
-| `:w`, `:q`, `:wq`, `:%s/a/b/g`, `:theme <name>` | Ex 명령 (다른 파일을 덮어쓸 때는 `:w!`) |
+| `:w`, `:q`, `:wq`, `:%s/a/b/g`, `:theme <name>`, `:set` | Ex 명령 (`:set`과 `:theme` 변경은 `~/.config/velix/config.toml`에 저장, 다른 파일을 덮어쓸 때는 `:w!`) |
 | `:w!` / `:e!` | 디스크에서 바뀐 파일 덮어쓰기 / 다시 읽기 (수정하지 않은 버퍼는 자동으로 다시 읽음) |
 
 ### Helix 엔진 다중 커서 & Tree-sitter 기능

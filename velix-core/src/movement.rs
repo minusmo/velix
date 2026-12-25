@@ -10,9 +10,18 @@ pub enum CharCategory {
     Punctuation,
 }
 
+/// Matches all line-break characters recognized by `ropey`'s default `unicode_lines` mode.
+#[inline]
+pub fn is_line_break(c: char) -> bool {
+    matches!(
+        c,
+        '\n' | '\r' | '\u{000B}' | '\u{000C}' | '\u{0085}' | '\u{2028}' | '\u{2029}'
+    )
+}
+
 #[inline]
 pub fn categorize_char(c: char) -> CharCategory {
-    if c == '\n' || c == '\r' {
+    if is_line_break(c) {
         CharCategory::Eol
     } else if c.is_whitespace() {
         CharCategory::Whitespace
@@ -23,17 +32,23 @@ pub fn categorize_char(c: char) -> CharCategory {
     }
 }
 
-/// Returns the char length of a line excluding trailing `\n` / `\r\n`.
+/// Returns the char length of a line excluding its trailing line break (`\n`, `\r\n`, `\r`, or Unicode line breaks).
 pub fn line_len_no_newline(slice: RopeSlice, line_idx: usize) -> usize {
     if line_idx >= slice.len_lines() {
         return 0;
     }
     let line = slice.line(line_idx);
     let mut len = line.len_chars();
-    if len > 0 && line.char(len - 1) == '\n' {
-        len -= 1;
+    if len == 0 {
+        return 0;
     }
-    if len > 0 && line.char(len - 1) == '\r' {
+    let last = line.char(len - 1);
+    if last == '\n' {
+        len -= 1;
+        if len > 0 && line.char(len - 1) == '\r' {
+            len -= 1;
+        }
+    } else if is_line_break(last) {
         len -= 1;
     }
     len
@@ -68,7 +83,7 @@ pub fn clamp_normal_pos(slice: RopeSlice, pos: usize) -> usize {
     let line_idx = slice.char_to_line(pos.min(len.saturating_sub(1)));
     let line_start = slice.line_to_char(line_idx);
     let line_len = line_len_no_newline(slice, line_idx);
-    if pos == len && len > 0 && slice.char(len - 1) == '\n' {
+    if pos == len && len > 0 && is_line_break(slice.char(len - 1)) {
         // Empty trailing line after final newline: clamp to previous line's last char if Vim-style
         return pos.min(len);
     }
@@ -142,14 +157,14 @@ pub fn move_vertically(
     (target_start + col.min(max_col), col)
 }
 
-/// Number of editable lines in a Rope (ignores the phantom empty line after trailing `\n`).
+/// Number of editable lines in a Rope (ignores the phantom empty line after a trailing line break).
 pub fn effective_line_count(slice: RopeSlice) -> usize {
     let len = slice.len_chars();
     if len == 0 {
         return 1;
     }
     let lines = slice.len_lines();
-    if slice.char(len - 1) == '\n' && lines > 1 {
+    if is_line_break(slice.char(len - 1)) && lines > 1 {
         lines - 1
     } else {
         lines

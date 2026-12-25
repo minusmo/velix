@@ -14,6 +14,11 @@ impl SystemClipboard {
         }
         Ok(self.connection.as_mut().expect("connected above"))
     }
+
+    fn reconnect(&mut self) -> Result<&mut arboard::Clipboard, String> {
+        self.connection = None;
+        self.connect()
+    }
 }
 
 impl Clipboard for SystemClipboard {
@@ -21,11 +26,20 @@ impl Clipboard for SystemClipboard {
         match self.connect()?.get_text() {
             Ok(text) => Ok(Some(text)),
             Err(arboard::Error::ContentNotAvailable) => Ok(None),
-            Err(e) => Err(e.to_string()),
+            Err(_) => match self.reconnect()?.get_text() {
+                Ok(text) => Ok(Some(text)),
+                Err(arboard::Error::ContentNotAvailable) => Ok(None),
+                Err(e) => Err(e.to_string()),
+            },
         }
     }
 
     fn set(&mut self, text: &str) -> Result<(), String> {
-        self.connect()?.set_text(text).map_err(|e| e.to_string())
+        if self.connect()?.set_text(text).is_ok() {
+            return Ok(());
+        }
+        self.reconnect()?
+            .set_text(text)
+            .map_err(|e| e.to_string())
     }
 }

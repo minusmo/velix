@@ -19,3 +19,5 @@ tokio.workspace = true
 futures.workspace = true
 nucleo-matcher.workspace = true
 ignore.workspace = true
+serde.workspace = true
+toml.workspace = true
