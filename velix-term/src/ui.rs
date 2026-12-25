@@ -7,6 +7,7 @@ use velix_core::{DiskStatus, movement, search, DiagnosticSeverity, Document, Hig
 use velix_vim::Mode;
 
 use crate::app::{App, SplitAxis};
+use crate::explorer::ExplorerPrompt;
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
@@ -33,6 +34,25 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     let status_area = chunks[1];
     let cmd_area = chunks[2];
 
+    let panes_area = if app.explorer_open && app.explorer.is_some() && editor_area.width >= 16 {
+        let desired = app.explorer.as_ref().map(|e| e.width).unwrap_or(32);
+        let max_w = (editor_area.width / 2).max(12);
+        let sidebar_w = desired.min(max_w).min(editor_area.width.saturating_sub(4));
+        let cols = Layout::default()
+            .direction(LayoutDir::Horizontal)
+            .constraints([Constraint::Length(sidebar_w), Constraint::Min(1)])
+            .split(editor_area);
+        let explorer_rect = cols[0];
+        if let Some(ex) = app.explorer.as_mut() {
+            ex.last_height = explorer_rect.height.saturating_sub(2) as usize;
+            ex.ensure_visible();
+        }
+        render_explorer(frame, app, explorer_rect);
+        cols[1]
+    } else {
+        editor_area
+    };
+
     // Render panes (supports vertical/horizontal splits)
     let pane_count = app.panes.len().max(1);
     let constraints: Vec<Constraint> = (0..pane_count)
@@ -45,7 +65,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     let pane_areas = Layout::default()
         .direction(split_dir)
         .constraints(constraints)
-        .split(editor_area);
+        .split(panes_area);
 
     for (idx, &rect) in pane_areas.iter().enumerate() {
         app.panes[idx].last_height = rect.height as usize;
@@ -57,14 +77,16 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     render_command_bar(frame, app, cmd_area);
 
     // Floating overlays
-    if let Some((title, hints)) = app.vim.which_key_hints() {
-        render_which_key(frame, app, editor_area, title, &hints);
+    if !(app.explorer_open && app.explorer_focused) {
+        if let Some((title, hints)) = app.vim.which_key_hints() {
+            render_which_key(frame, app, editor_area, title, &hints);
+        }
     }
     if let Some(hover) = &app.hover_popup {
-        render_hover_popup(frame, app, editor_area, hover);
+        render_hover_popup(frame, app, panes_area, hover);
     }
     if app.completion_popup.is_some() {
-        render_completion_popup(frame, app, editor_area);
+        render_completion_popup(frame, app, panes_area);
     }
     if app.picker.is_some() {
         render_picker_modal(frame, app, area);
@@ -74,9 +96,147 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
 }
 
+fn render_explorer(frame: &mut Frame, app: &App, area: Rect) {
+    if area.width < 4 || area.height < 3 {
+        return;
+    }
+    let Some(ex) = &app.explorer else {
+        return;
+    };
+
+    let mut title = format!(" {} ", ex.root_label());
+    if ex.show_hidden {
+        title.push_str("[H] ");
+    }
+    if !ex.filter.trim().is_empty() {
+        title.push_str(&format!("/{}/ ", ex.filter));
+    }
+
+    let border_color = if app.explorer_focused {
+        app.theme.accent
+    } else {
+        app.theme.border
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(title)
+        .border_style(Style::default().fg(border_color))
+        .style(Style::default().bg(app.theme.surface).fg(app.theme.fg));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    if ex.entries.is_empty() {
+        let empty_label = if ex.filter.trim().is_empty() {
+            "  (empty)"
+        } else {
+            "  (no matches)"
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                empty_label,
+                Style::default().fg(app.theme.muted),
+            )))
+            .style(Style::default().bg(app.theme.surface)),
+            inner,
+        );
+        return;
+    }
+
+    let active_path = app.active_doc().path.as_deref();
+    let visible_rows = inner.height as usize;
+    let items: Vec<ListItem<'static>> = ex
+        .entries
+        .iter()
+        .enumerate()
+        .skip(ex.scroll_row)
+        .take(visible_rows)
+        .map(|(idx, entry)| {
+            let is_selected = idx == ex.selected;
+            let is_active_file = !entry.is_dir && active_path == Some(entry.path.as_path());
+            let is_modified = !entry.is_dir
+                && app
+                    .documents
+                    .iter()
+                    .any(|d| d.path.as_deref() == Some(entry.path.as_path()) && d.is_modified());
+
+            let row_bg = if is_selected {
+                if app.explorer_focused {
+                    app.theme.selection_bg
+                } else {
+                    app.theme.cursor_line_bg
+                }
+            } else {
+                app.theme.surface
+            };
+
+            let mut spans: Vec<Span<'static>> = Vec::new();
+            if entry.depth > 0 {
+                spans.push(Span::styled(
+                    "│ ".repeat(entry.depth),
+                    Style::default().fg(app.theme.gutter_fg).bg(row_bg),
+                ));
+            }
+
+            let (icon, icon_color) = if entry.is_dir {
+                let glyph = if entry.expanded { "▾ " } else { "▸ " };
+                (glyph, app.theme.accent)
+            } else if is_active_file {
+                ("• ", app.theme.accent)
+            } else {
+                ("  ", app.theme.muted)
+            };
+            spans.push(Span::styled(
+                icon.to_string(),
+                Style::default().fg(icon_color).bg(row_bg),
+            ));
+
+            let mut label = if entry.is_dir {
+                format!("{}/", entry.name)
+            } else {
+                entry.name.clone()
+            };
+            if entry.is_symlink {
+                label.push('@');
+            }
+            if is_modified {
+                label.push_str(" [+]");
+            }
+
+            let mut name_style = if entry.is_dir {
+                Style::default()
+                    .fg(app.theme.syn_keyword)
+                    .bg(row_bg)
+                    .add_modifier(Modifier::BOLD)
+            } else if is_active_file {
+                Style::default()
+                    .fg(app.theme.accent)
+                    .bg(row_bg)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(app.theme.fg).bg(row_bg)
+            };
+            if is_selected && app.explorer_focused {
+                name_style = name_style.fg(app.theme.accent).add_modifier(Modifier::BOLD);
+            }
+
+            spans.push(Span::styled(label, name_style));
+            ListItem::new(Line::from(spans)).style(Style::default().bg(row_bg))
+        })
+        .collect();
+
+    frame.render_widget(
+        List::new(items).style(Style::default().bg(app.theme.surface)),
+        inner,
+    );
+}
+
 fn render_pane(frame: &mut Frame, app: &App, pane_idx: usize, area: Rect) {
     let pane = &app.panes[pane_idx];
-    let is_active = pane_idx == app.active_pane;
+    let is_active = pane_idx == app.active_pane && !(app.explorer_open && app.explorer_focused);
     let Some(doc) = app.doc_by_id(pane.doc_id) else {
         return;
     };
@@ -370,26 +530,26 @@ fn render_welcome_screen(frame: &mut Frame, app: &App, area: Rect) {
         )),
         Line::from(""),
         Line::from(vec![
-            Span::styled("  <Space>f ", Style::default().fg(app.theme.syn_keyword).add_modifier(Modifier::BOLD)),
-            Span::styled("Fuzzy file picker        ", Style::default().fg(app.theme.fg)),
+            Span::styled("  <Space>e ", Style::default().fg(app.theme.syn_keyword).add_modifier(Modifier::BOLD)),
+            Span::styled("File explorer sidebar    ", Style::default().fg(app.theme.fg)),
             Span::styled("  <C-n>      ", Style::default().fg(app.theme.syn_function).add_modifier(Modifier::BOLD)),
             Span::styled("Add next occurrence cursor", Style::default().fg(app.theme.fg)),
         ]),
         Line::from(vec![
-            Span::styled("  <Space>/ ", Style::default().fg(app.theme.syn_keyword).add_modifier(Modifier::BOLD)),
-            Span::styled("Global live grep         ", Style::default().fg(app.theme.fg)),
+            Span::styled("  <Space>f ", Style::default().fg(app.theme.syn_keyword).add_modifier(Modifier::BOLD)),
+            Span::styled("Fuzzy file picker        ", Style::default().fg(app.theme.fg)),
             Span::styled("  <A-j>/<A-k>", Style::default().fg(app.theme.syn_function).add_modifier(Modifier::BOLD)),
             Span::styled(" Add cursor below / above", Style::default().fg(app.theme.fg)),
         ]),
         Line::from(vec![
-            Span::styled("  <Space>s ", Style::default().fg(app.theme.syn_keyword).add_modifier(Modifier::BOLD)),
-            Span::styled("Document symbols (AST)   ", Style::default().fg(app.theme.fg)),
+            Span::styled("  <Space>/ ", Style::default().fg(app.theme.syn_keyword).add_modifier(Modifier::BOLD)),
+            Span::styled("Global live grep         ", Style::default().fg(app.theme.fg)),
             Span::styled("  Visual s/S ", Style::default().fg(app.theme.syn_function).add_modifier(Modifier::BOLD)),
             Span::styled("Helix regex select / split", Style::default().fg(app.theme.fg)),
         ]),
         Line::from(vec![
-            Span::styled("  <Space>d ", Style::default().fg(app.theme.syn_keyword).add_modifier(Modifier::BOLD)),
-            Span::styled("LSP Diagnostics          ", Style::default().fg(app.theme.fg)),
+            Span::styled("  <Space>s ", Style::default().fg(app.theme.syn_keyword).add_modifier(Modifier::BOLD)),
+            Span::styled("Document symbols (AST)   ", Style::default().fg(app.theme.fg)),
             Span::styled("  daf / cif  ", Style::default().fg(app.theme.syn_function).add_modifier(Modifier::BOLD)),
             Span::styled("Tree-sitter AST text objects", Style::default().fg(app.theme.fg)),
         ]),
@@ -401,7 +561,7 @@ fn render_welcome_screen(frame: &mut Frame, app: &App, area: Rect) {
         ]),
         Line::from(""),
         Line::from(Span::styled(
-            "  Press `i` to start typing, `<Space>f` to open a file, or `:q` to quit.",
+            "  Press `i` to start typing, `<Space>e` for file explorer, `<Space>f` for fuzzy finder, or `:q` to quit.",
             Style::default().fg(app.theme.muted),
         )),
     ];
@@ -412,6 +572,47 @@ fn render_welcome_screen(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn render_statusline(frame: &mut Frame, app: &App, area: Rect) {
+    if app.explorer_open && app.explorer_focused {
+        if let Some(ex) = &app.explorer {
+            let selected_rel = ex
+                .selected_entry()
+                .map(|e| ex.relative_display(&e.path))
+                .unwrap_or_else(|| ex.root_dir.display().to_string());
+            let mut left_spans = vec![
+                Span::styled(" EXPLORER ", app.theme.mode_style(Mode::Command)),
+                Span::styled(
+                    format!(" {selected_rel} "),
+                    Style::default()
+                        .fg(app.theme.status_fg)
+                        .bg(app.theme.status_bg)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ];
+            let pos_str = if ex.entries.is_empty() {
+                "0/0".to_string()
+            } else {
+                format!("{}/{}", ex.selected + 1, ex.entries.len())
+            };
+            let right_text =
+                format!("a:new r:ren d:del /:filter H:hidden q:close │ {pos_str}");
+            let left_len: usize = left_spans.iter().map(|s| s.content.chars().count()).sum();
+            let right_len = right_text.chars().count() + 1;
+            let pad = (area.width as usize).saturating_sub(left_len + right_len);
+            left_spans.push(Span::styled(
+                " ".repeat(pad),
+                Style::default().bg(app.theme.status_bg),
+            ));
+            left_spans.push(Span::styled(
+                format!("{right_text} "),
+                Style::default()
+                    .fg(app.theme.status_fg)
+                    .bg(app.theme.status_bg),
+            ));
+            frame.render_widget(Paragraph::new(Line::from(left_spans)), area);
+            return;
+        }
+    }
+
     let doc = app.active_doc();
     let slice = doc.text.slice(..);
     let pos = doc.selection.primary().cursor(slice);
@@ -522,6 +723,76 @@ fn render_statusline(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn render_command_bar(frame: &mut Frame, app: &App, area: Rect) {
+    if app.explorer_open && app.explorer_focused {
+        if let Some(ex) = &app.explorer {
+            if let Some(prompt) = &ex.prompt {
+                let (prefix, input, accent_color) = match prompt {
+                    ExplorerPrompt::Create { base_dir, input } => {
+                        let rel = ex.relative_display(base_dir);
+                        let loc = if rel.is_empty() {
+                            ex.root_label()
+                        } else {
+                            format!("{rel}/")
+                        };
+                        (
+                            format!(" New in {loc} (end with / for dir): "),
+                            input.as_str(),
+                            app.theme.accent,
+                        )
+                    }
+                    ExplorerPrompt::Rename { target, input } => {
+                        let old = ex.relative_display(target);
+                        (format!(" Rename '{old}' -> "), input.as_str(), app.theme.accent)
+                    }
+                    ExplorerPrompt::Delete {
+                        target,
+                        is_dir,
+                        input,
+                    } => {
+                        let kind = if *is_dir { "directory" } else { "file" };
+                        let rel = ex.relative_display(target);
+                        (
+                            format!(" Delete {kind} '{rel}'? (y/N): "),
+                            input.as_str(),
+                            app.theme.diag_error,
+                        )
+                    }
+                    ExplorerPrompt::Filter { input } => {
+                        (" Filter explorer: ".to_string(), input.as_str(), app.theme.accent)
+                    }
+                };
+                let content = Line::from(vec![
+                    Span::styled(
+                        prefix,
+                        Style::default()
+                            .fg(accent_color)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(input.to_string(), Style::default().fg(app.theme.fg)),
+                    Span::styled("█", Style::default().fg(accent_color)),
+                ]);
+                frame.render_widget(
+                    Paragraph::new(content).style(Style::default().bg(app.theme.surface)),
+                    area,
+                );
+                return;
+            }
+            if ex.pending_ctrl_w {
+                let content = Line::from(Span::styled(
+                    " <C-w> (l/w: focus editor, q: close explorer)",
+                    Style::default()
+                        .fg(app.theme.accent)
+                        .add_modifier(Modifier::BOLD),
+                ));
+                frame.render_widget(
+                    Paragraph::new(content).style(Style::default().bg(app.theme.surface)),
+                    area,
+                );
+                return;
+            }
+        }
+    }
+
     let content = match app.vim.mode {
         Mode::Command => Line::from(vec![
             Span::styled(":", Style::default().fg(app.theme.accent).add_modifier(Modifier::BOLD)),
@@ -807,12 +1078,19 @@ fn render_help_modal(frame: &mut Frame, app: &App, area: Rect) {
         Line::from("  ]f / [f, ]c / [c       Jump to next / previous function or class"),
         Line::from(""),
         Line::from(Span::styled("Batteries-Included Leader (<Space>) & Ex Commands:", Style::default().fg(app.theme.syn_string).add_modifier(Modifier::BOLD))),
+        Line::from("  <Space>e / E / :Ex     Toggle File Explorer / Focus & reveal active file"),
         Line::from("  <Space>f / b / /       Fuzzy File Picker / Buffers / Global Live Grep"),
         Line::from("  <Space>s / d / k       Document Symbols / LSP Diagnostics / LSP Hover (`K`)"),
         Line::from("  gd / gr / ]d / [d      LSP Go to Definition / References / Next-Prev Diagnostic"),
-        Line::from("  <C-w>v / s / h,j,k,l   Vertical/Horizontal splits & navigation"),
+        Line::from("  <C-w>v / s / h,j,k,l   Vertical/Horizontal splits & navigation (incl. explorer)"),
         Line::from("  :w! / :e!              File changed on disk: overwrite it / load it"),
         Line::from("  :w :q :wq :e :%s/a/b/g :theme monochrome|catppuccin|tokyonight|gruvbox|helix"),
+        Line::from(""),
+        Line::from(Span::styled("File Explorer Keys (when sidebar is focused):", Style::default().fg(app.theme.syn_type).add_modifier(Modifier::BOLD))),
+        Line::from("  j/k gg/G h/l Enter     Navigate, collapse/parent, expand/open file (p: preview, v/s: split)"),
+        Line::from("  a / r / d / y,Y        New file (end / for dir) / Rename / Delete / Copy rel or abs path"),
+        Line::from("  / / H(.) / R / - / C   Filter / Hidden files / Refresh / Parent dir / Set root (< > resize)"),
+        Line::from("  Esc / <C-w>l / q       Clear filter or focus editor / Close explorer"),
         Line::from(""),
         Line::from(Span::styled("Press Esc, q, or Enter to close.", Style::default().fg(app.theme.muted))),
     ];
@@ -917,6 +1195,51 @@ mod tests {
             .collect::<Vec<_>>()
             .join("");
         assert!(rendered.contains("File Picker"));
+    }
+
+    #[test]
+    fn renders_file_explorer_sidebar_and_prompts_without_panic() {
+        let dir = std::env::temp_dir().join(format!("velix-ui-explorer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("docs")).unwrap();
+        let file = dir.join("hello.txt");
+        std::fs::write(&file, "hello world\n").unwrap();
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut app = App::new(dir.clone(), &[file], tx).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+
+        // Open explorer with <Space>e
+        app.handle_crossterm_key(CtKeyEvent::new(CtKeyCode::Char(' '), KeyModifiers::NONE));
+        app.handle_crossterm_key(CtKeyEvent::new(CtKeyCode::Char('e'), KeyModifiers::NONE));
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let rendered: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect::<Vec<_>>()
+            .join("");
+        assert!(rendered.contains("EXPLORER"));
+        assert!(rendered.contains("docs/"));
+        assert!(rendered.contains("hello.txt"));
+
+        // Trigger filter prompt `/`
+        app.handle_crossterm_key(CtKeyEvent::new(CtKeyCode::Char('/'), KeyModifiers::NONE));
+        app.handle_crossterm_key(CtKeyEvent::new(CtKeyCode::Char('h'), KeyModifiers::NONE));
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let rendered: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect::<Vec<_>>()
+            .join("");
+        assert!(rendered.contains("Filter explorer:"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Drive the whole app (pickers, splits, scrolling) with pseudo-random keys and render

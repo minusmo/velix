@@ -18,6 +18,7 @@ pub enum ExCommand {
     },
     SetOption { name: String, value: Option<String> },
     Theme(String),
+    Explore { path: Option<String> },
     LspInfo,
     Help,
     Unknown(String),
@@ -88,6 +89,9 @@ pub fn parse_ex_command(input: &str) -> ExCommand {
             }
         }
         "theme" | "colorscheme" => ExCommand::Theme(arg.unwrap_or("monochrome").to_string()),
+        "Ex" | "Explore" | "E" | "explorer" => ExCommand::Explore {
+            path: arg.map(ToString::to_string),
+        },
         "lsp" | "lsp-info" | "LspInfo" => ExCommand::LspInfo,
         "h" | "help" => ExCommand::Help,
         _ => ExCommand::Unknown(format!("Unknown command: :{trimmed}")),
@@ -155,5 +159,12 @@ mod tests {
             }
         );
         assert_eq!(parse_ex_command("theme tokyonight"), ExCommand::Theme("tokyonight".into()));
+        assert_eq!(parse_ex_command("Ex"), ExCommand::Explore { path: None });
+        assert_eq!(
+            parse_ex_command("Explore src"),
+            ExCommand::Explore {
+                path: Some("src".into())
+            }
+        );
     }
 }

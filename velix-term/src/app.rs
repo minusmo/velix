@@ -6,12 +6,14 @@ use anyhow::Result;
 use crossterm::event::{KeyCode as CtKeyCode, KeyEvent as CtKeyEvent, KeyModifiers};
 use tokio::sync::mpsc;
 use velix_core::{
-    movement, Assoc, DiskStatus, Document, DocumentId, Range, Selection, Transaction,
+    movement, Assoc, DiskStatus, Document, DocumentId, LanguageId, Range, Selection, Syntax,
+    Transaction,
 };
 use velix_lsp::{CompletionCandidate, LspEvent, LspManager};
-use velix_vim::{EditorEffect, KeyCode, KeyEvent, Mode, VimEngine, WindowDir};
+use velix_vim::{EditorEffect, KeyCode, KeyEvent, Mode, RegisterContent, VimEngine, WindowDir};
 
 use crate::config::{Config, LspServerConfig};
+use crate::explorer::{ExplorerPrompt, ExplorerState};
 use crate::picker::{PickerItem, PickerState, PickerTarget};
 use crate::theme::Theme;
 
@@ -75,6 +77,9 @@ pub struct App {
     pub lsp: LspManager,
     pub theme: Theme,
     pub options: EditorOptions,
+    pub explorer: Option<ExplorerState>,
+    pub explorer_open: bool,
+    pub explorer_focused: bool,
     pub picker: Option<PickerState>,
     pub hover_popup: Option<String>,
     pub completion_popup: Option<CompletionPopup>,
@@ -114,17 +119,34 @@ impl App {
         lsp_tx: mpsc::UnboundedSender<LspEvent>,
         config_path: Option<PathBuf>,
     ) -> Result<Self> {
+        let mut regular_files = Vec::new();
+        let mut initial_dir: Option<PathBuf> = None;
+        for path in files {
+            let abs = normalize_path(path, &root_dir);
+            if abs.is_dir() {
+                if initial_dir.is_none() {
+                    initial_dir = Some(abs);
+                }
+            } else {
+                regular_files.push(path.clone());
+            }
+        }
+        let effective_root = initial_dir.clone().unwrap_or(root_dir);
+
         let mut app = Self {
-            root_dir: root_dir.clone(),
+            root_dir: effective_root.clone(),
             documents: Vec::new(),
             next_doc_id: 1,
             panes: Vec::new(),
             active_pane: 0,
             split_axis: SplitAxis::Vertical,
             vim: VimEngine::new(),
-            lsp: LspManager::new(root_dir, lsp_tx),
+            lsp: LspManager::new(effective_root, lsp_tx),
             theme: Theme::monochrome(),
             options: EditorOptions::default(),
+            explorer: None,
+            explorer_open: false,
+            explorer_focused: false,
             picker: None,
             hover_popup: None,
             completion_popup: None,
@@ -144,7 +166,7 @@ impl App {
             app.load_config(path);
         }
 
-        if files.is_empty() {
+        if regular_files.is_empty() {
             let id = app.alloc_doc_id();
             app.documents.push(Document::empty(id));
             app.panes.push(Pane {
@@ -154,7 +176,7 @@ impl App {
                 last_height: 24,
             });
         } else {
-            for (i, path) in files.iter().enumerate() {
+            for (i, path) in regular_files.iter().enumerate() {
                 let doc_id = app.open_or_find_doc(path)?;
                 if i == 0 {
                     app.panes.push(Pane {
@@ -166,6 +188,11 @@ impl App {
                 }
             }
         }
+
+        if let Some(dir) = initial_dir {
+            app.open_explorer(Some(&dir));
+        }
+
         Ok(app)
     }
 
@@ -345,7 +372,13 @@ impl App {
             return;
         }
 
-        // 3. LSP Completion menu
+        // 3. Focused File Explorer sidebar
+        if self.explorer_open && self.explorer_focused {
+            self.handle_explorer_key(ct_key);
+            return;
+        }
+
+        // 4. LSP Completion menu
         if self.completion_popup.is_some() {
             if self.handle_completion_key(ct_key) {
                 return;
@@ -444,7 +477,8 @@ impl App {
                 self.sync_macro_edits();
             }
             self.finish_key(effects);
-            if self.should_quit || self.picker.is_some() || self.help_popup {
+            if self.should_quit || self.picker.is_some() || self.help_popup || self.explorer_focused
+            {
                 self.macro_frames.clear();
             }
             if Instant::now() >= deadline {
@@ -506,6 +540,25 @@ impl App {
         if let Some(p) = self.picker.as_mut() {
             p.query.extend(text.chars().take_while(|c| !matches!(c, '\r' | '\n')));
             p.update_query();
+            return;
+        }
+        if self.explorer_open && self.explorer_focused {
+            if let Some(ex) = self.explorer.as_mut() {
+                let is_filter = matches!(ex.prompt, Some(ExplorerPrompt::Filter { .. }));
+                if let Some(prompt) = ex.prompt.as_mut() {
+                    let line: String = text
+                        .chars()
+                        .take_while(|c| !matches!(c, '\r' | '\n'))
+                        .collect();
+                    prompt.input_mut().push_str(&line);
+                    if is_filter {
+                        if let Some(ExplorerPrompt::Filter { input }) = &ex.prompt {
+                            ex.filter = input.clone();
+                        }
+                        ex.refresh();
+                    }
+                }
+            }
             return;
         }
         self.completion_popup = None;
@@ -681,11 +734,620 @@ impl App {
         }
     }
 
+    pub fn toggle_explorer(&mut self) {
+        if self.explorer_open {
+            self.close_explorer();
+        } else {
+            self.open_explorer(None);
+        }
+    }
+
+    pub fn open_explorer(&mut self, target: Option<&Path>) {
+        let mut reveal_target: Option<PathBuf> = None;
+        let requested_root: Option<PathBuf> = if let Some(raw) = target {
+            let abs = normalize_path(raw, &self.root_dir);
+            if abs.is_dir() {
+                Some(abs)
+            } else if abs.exists() {
+                reveal_target = Some(abs.clone());
+                abs.parent().map(Path::to_path_buf)
+            } else {
+                self.fail(format!("Directory not found: {}", raw.display()));
+                return;
+            }
+        } else {
+            reveal_target = self.active_doc().path.clone();
+            None
+        };
+
+        let root_for_new = requested_root
+            .clone()
+            .unwrap_or_else(|| self.root_dir.clone());
+        let ex = self
+            .explorer
+            .get_or_insert_with(|| ExplorerState::new(root_for_new));
+        if let Some(new_root) = requested_root {
+            if ex.root_dir != new_root {
+                ex.set_root(new_root);
+            } else {
+                ex.refresh();
+            }
+        } else {
+            ex.refresh();
+        }
+        ex.prompt = None;
+        ex.pending_g = false;
+        ex.pending_ctrl_w = false;
+
+        if let Some(ref file) = reveal_target {
+            ex.reveal_path(file);
+        }
+
+        self.hover_popup = None;
+        self.completion_popup = None;
+        self.explorer_open = true;
+        self.explorer_focused = true;
+        self.status_message = format!("Explorer: {}", ex.root_dir.display());
+    }
+
+    pub fn close_explorer(&mut self) {
+        self.explorer_open = false;
+        self.explorer_focused = false;
+        if let Some(ex) = self.explorer.as_mut() {
+            ex.prompt = None;
+            ex.pending_g = false;
+            ex.pending_ctrl_w = false;
+        }
+    }
+
+    fn open_in_split(&mut self, path: &Path, axis: SplitAxis) {
+        self.split_axis = axis;
+        let clone = self.panes[self.active_pane].clone();
+        self.panes.push(clone);
+        self.active_pane = self.panes.len() - 1;
+        self.open_in_active_pane(path, None, None);
+    }
+
+    fn update_open_buffers_after_rename(&mut self, old_path: &Path, new_path: &Path) {
+        let mut lsp_updates: Vec<(LanguageId, PathBuf, LanguageId, PathBuf, i32, String)> =
+            Vec::new();
+        for doc in &mut self.documents {
+            let Some(doc_path) = doc.path.clone() else {
+                continue;
+            };
+            let Ok(suffix) = doc_path.strip_prefix(old_path) else {
+                continue;
+            };
+            let updated_path = if suffix.as_os_str().is_empty() {
+                new_path.to_path_buf()
+            } else {
+                new_path.join(suffix)
+            };
+            let old_lang = doc.language;
+            let new_lang = LanguageId::from_path(&updated_path);
+            doc.path = Some(updated_path.clone());
+            if new_lang != old_lang {
+                doc.language = new_lang;
+                doc.syntax = Syntax::new(new_lang, &doc.text);
+            }
+            lsp_updates.push((
+                old_lang,
+                doc_path,
+                new_lang,
+                updated_path,
+                doc.version,
+                doc.text.to_string(),
+            ));
+        }
+        for (old_lang, old_p, new_lang, new_p, version, text) in lsp_updates {
+            if let Some(client) = self.lsp.get(old_lang) {
+                client.did_close(&old_p);
+            }
+            if let Some(client) = self.lsp.ensure_client(new_lang, Some(&new_p)) {
+                client.did_open(&new_p, new_lang.lsp_language_id_for_path(&new_p), version, &text);
+            }
+        }
+    }
+
+    fn handle_explorer_key(&mut self, key: CtKeyEvent) {
+        let has_prompt = self
+            .explorer
+            .as_ref()
+            .map(|e| e.prompt.is_some())
+            .unwrap_or(false);
+        if has_prompt {
+            self.handle_explorer_prompt_key(key);
+            return;
+        }
+
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+
+        let pending_ctrl_w = self
+            .explorer
+            .as_ref()
+            .map(|e| e.pending_ctrl_w)
+            .unwrap_or(false);
+        if pending_ctrl_w {
+            if let Some(ex) = self.explorer.as_mut() {
+                ex.pending_ctrl_w = false;
+            }
+            match key.code {
+                CtKeyCode::Char('l') | CtKeyCode::Char('w') | CtKeyCode::Right => {
+                    self.explorer_focused = false;
+                    self.active_pane = 0;
+                }
+                CtKeyCode::Char('q') | CtKeyCode::Char('c') => {
+                    self.close_explorer();
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        let pending_g = self
+            .explorer
+            .as_ref()
+            .map(|e| e.pending_g)
+            .unwrap_or(false);
+        if pending_g {
+            if let Some(ex) = self.explorer.as_mut() {
+                ex.pending_g = false;
+                if !ctrl && key.code == CtKeyCode::Char('g') {
+                    ex.jump_top();
+                    return;
+                }
+            }
+        }
+
+        if ctrl {
+            match key.code {
+                CtKeyCode::Char('w') => {
+                    if let Some(ex) = self.explorer.as_mut() {
+                        ex.pending_ctrl_w = true;
+                    }
+                }
+                CtKeyCode::Char('d') => {
+                    if let Some(ex) = self.explorer.as_mut() {
+                        ex.scroll_half_page(true);
+                    }
+                }
+                CtKeyCode::Char('u') => {
+                    if let Some(ex) = self.explorer.as_mut() {
+                        ex.scroll_half_page(false);
+                    }
+                }
+                CtKeyCode::Char('l') => {
+                    self.explorer_focused = false;
+                    self.active_pane = 0;
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        match key.code {
+            CtKeyCode::Char('j') | CtKeyCode::Down => {
+                if let Some(ex) = self.explorer.as_mut() {
+                    ex.move_by(1);
+                }
+            }
+            CtKeyCode::Char('k') | CtKeyCode::Up => {
+                if let Some(ex) = self.explorer.as_mut() {
+                    ex.move_by(-1);
+                }
+            }
+            CtKeyCode::PageDown => {
+                if let Some(ex) = self.explorer.as_mut() {
+                    ex.scroll_half_page(true);
+                }
+            }
+            CtKeyCode::PageUp => {
+                if let Some(ex) = self.explorer.as_mut() {
+                    ex.scroll_half_page(false);
+                }
+            }
+            CtKeyCode::Char('g') => {
+                if let Some(ex) = self.explorer.as_mut() {
+                    ex.pending_g = true;
+                }
+            }
+            CtKeyCode::Char('G') => {
+                if let Some(ex) = self.explorer.as_mut() {
+                    ex.jump_bottom();
+                }
+            }
+            CtKeyCode::Enter | CtKeyCode::Char('o') => {
+                let sel = self
+                    .explorer
+                    .as_ref()
+                    .and_then(|e| e.selected_entry().cloned());
+                if let Some(entry) = sel {
+                    if entry.is_dir {
+                        if let Some(ex) = self.explorer.as_mut() {
+                            ex.toggle_dir_selected();
+                        }
+                    } else {
+                        self.open_in_active_pane(&entry.path, None, None);
+                        self.explorer_focused = false;
+                    }
+                }
+            }
+            CtKeyCode::Char('l') | CtKeyCode::Right => {
+                let sel = self
+                    .explorer
+                    .as_ref()
+                    .and_then(|e| e.selected_entry().cloned());
+                if let Some(entry) = sel {
+                    if entry.is_dir {
+                        if let Some(ex) = self.explorer.as_mut() {
+                            ex.expand_selected_dir();
+                        }
+                    } else {
+                        self.open_in_active_pane(&entry.path, None, None);
+                        self.explorer_focused = false;
+                    }
+                }
+            }
+            CtKeyCode::Char('h') | CtKeyCode::Left => {
+                if let Some(ex) = self.explorer.as_mut() {
+                    ex.collapse_or_parent();
+                }
+            }
+            CtKeyCode::Char(' ') => {
+                let sel = self
+                    .explorer
+                    .as_ref()
+                    .and_then(|e| e.selected_entry().cloned());
+                if let Some(entry) = sel {
+                    if entry.is_dir {
+                        if let Some(ex) = self.explorer.as_mut() {
+                            ex.toggle_dir_selected();
+                        }
+                    } else {
+                        self.open_in_active_pane(&entry.path, None, None);
+                    }
+                }
+            }
+            CtKeyCode::Char('p') => {
+                let sel = self
+                    .explorer
+                    .as_ref()
+                    .and_then(|e| e.selected_entry().cloned());
+                if let Some(entry) = sel {
+                    if !entry.is_dir {
+                        self.open_in_active_pane(&entry.path, None, None);
+                    }
+                }
+            }
+            CtKeyCode::Char('v') => {
+                let sel = self
+                    .explorer
+                    .as_ref()
+                    .and_then(|e| e.selected_entry().cloned());
+                if let Some(entry) = sel {
+                    if !entry.is_dir {
+                        self.open_in_split(&entry.path, SplitAxis::Vertical);
+                        self.explorer_focused = false;
+                    }
+                }
+            }
+            CtKeyCode::Char('s') => {
+                let sel = self
+                    .explorer
+                    .as_ref()
+                    .and_then(|e| e.selected_entry().cloned());
+                if let Some(entry) = sel {
+                    if !entry.is_dir {
+                        self.open_in_split(&entry.path, SplitAxis::Horizontal);
+                        self.explorer_focused = false;
+                    }
+                }
+            }
+            CtKeyCode::Char('a') => {
+                if let Some(ex) = self.explorer.as_mut() {
+                    let base_dir = ex.target_dir_for_create();
+                    ex.prompt = Some(ExplorerPrompt::Create {
+                        base_dir,
+                        input: String::new(),
+                    });
+                }
+            }
+            CtKeyCode::Char('r') => {
+                if let Some(ex) = self.explorer.as_mut() {
+                    if let Some(entry) = ex.selected_entry().cloned() {
+                        let base_name = entry
+                            .path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or(&entry.name)
+                            .to_string();
+                        ex.prompt = Some(ExplorerPrompt::Rename {
+                            target: entry.path,
+                            input: base_name,
+                        });
+                    }
+                }
+            }
+            CtKeyCode::Char('d') => {
+                if let Some(ex) = self.explorer.as_mut() {
+                    if let Some(entry) = ex.selected_entry().cloned() {
+                        ex.prompt = Some(ExplorerPrompt::Delete {
+                            target: entry.path,
+                            is_dir: entry.is_dir,
+                            input: String::new(),
+                        });
+                    }
+                }
+            }
+            CtKeyCode::Char('y') | CtKeyCode::Char('Y') => {
+                let absolute = key.code == CtKeyCode::Char('Y');
+                let copied = self.explorer.as_ref().and_then(|ex| {
+                    ex.selected_entry().map(|e| {
+                        if absolute {
+                            e.path.display().to_string()
+                        } else {
+                            ex.relative_display(&e.path)
+                        }
+                    })
+                });
+                if let Some(path_str) = copied {
+                    self.vim.registers.write(
+                        Some('+'),
+                        RegisterContent::single(path_str.clone(), false),
+                        true,
+                    );
+                    if let Some(err) = self.vim.registers.take_error() {
+                        self.status_message = format!("Copied '{path_str}' (clipboard: {err})");
+                    } else {
+                        self.status_message = format!("Copied path: {path_str}");
+                    }
+                }
+            }
+            CtKeyCode::Char('/') => {
+                if let Some(ex) = self.explorer.as_mut() {
+                    let current = ex.filter.clone();
+                    ex.prompt = Some(ExplorerPrompt::Filter { input: current });
+                }
+            }
+            CtKeyCode::Char('H') | CtKeyCode::Char('.') => {
+                if let Some(ex) = self.explorer.as_mut() {
+                    ex.toggle_hidden();
+                    self.status_message = if ex.show_hidden {
+                        "Explorer: showing hidden files".into()
+                    } else {
+                        "Explorer: hiding dotfiles".into()
+                    };
+                }
+            }
+            CtKeyCode::Char('R') => {
+                if let Some(ex) = self.explorer.as_mut() {
+                    ex.refresh();
+                    self.status_message = "Explorer refreshed".into();
+                }
+            }
+            CtKeyCode::Char('-') | CtKeyCode::Backspace => {
+                if let Some(ex) = self.explorer.as_mut() {
+                    if ex.go_parent() {
+                        self.status_message = format!("Explorer root: {}", ex.root_dir.display());
+                    }
+                }
+            }
+            CtKeyCode::Char('C') => {
+                if let Some(ex) = self.explorer.as_mut() {
+                    if let Some(entry) = ex.selected_entry().cloned() {
+                        if entry.is_dir {
+                            ex.set_root(entry.path);
+                            self.status_message =
+                                format!("Explorer root: {}", ex.root_dir.display());
+                        }
+                    }
+                }
+            }
+            CtKeyCode::Char('<') => {
+                if let Some(ex) = self.explorer.as_mut() {
+                    ex.resize_width(-4);
+                }
+            }
+            CtKeyCode::Char('>') => {
+                if let Some(ex) = self.explorer.as_mut() {
+                    ex.resize_width(4);
+                }
+            }
+            CtKeyCode::Esc => {
+                let cleared_filter = if let Some(ex) = self.explorer.as_mut() {
+                    if !ex.filter.is_empty() {
+                        ex.filter.clear();
+                        ex.refresh();
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if cleared_filter {
+                    self.status_message = "Explorer filter cleared".into();
+                } else {
+                    self.explorer_focused = false;
+                }
+            }
+            CtKeyCode::Char('q') => {
+                self.close_explorer();
+            }
+            CtKeyCode::Char('?') => {
+                self.help_popup = true;
+            }
+            CtKeyCode::Char(':') => {
+                // Allow typing Ex commands (like :q or :w) directly from the explorer
+                self.explorer_focused = false;
+                self.handle_crossterm_key(key);
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_explorer_prompt_key(&mut self, key: CtKeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            CtKeyCode::Esc => {
+                if let Some(ex) = self.explorer.as_mut() {
+                    let was_filter = matches!(ex.prompt, Some(ExplorerPrompt::Filter { .. }));
+                    ex.prompt = None;
+                    if was_filter && !ex.filter.is_empty() {
+                        ex.filter.clear();
+                        ex.refresh();
+                    }
+                }
+                self.status_message = "Cancelled".into();
+            }
+            CtKeyCode::Enter => {
+                let prompt = self.explorer.as_mut().and_then(|ex| ex.prompt.take());
+                let Some(prompt) = prompt else {
+                    return;
+                };
+                match prompt {
+                    ExplorerPrompt::Create { base_dir, input } => {
+                        let res = self
+                            .explorer
+                            .as_mut()
+                            .map(|ex| ex.create_entry(&base_dir, &input));
+                        match res {
+                            Some(Ok((path, is_dir))) => {
+                                let rel = self
+                                    .explorer
+                                    .as_ref()
+                                    .map(|ex| ex.relative_display(&path))
+                                    .unwrap_or_else(|| path.display().to_string());
+                                if is_dir {
+                                    self.status_message = format!("Created directory {rel}/");
+                                } else {
+                                    self.open_in_active_pane(&path, None, None);
+                                    self.explorer_focused = false;
+                                    self.status_message = format!("Created {rel}");
+                                }
+                            }
+                            Some(Err(e)) => {
+                                self.status_message = format!("Create failed: {e}");
+                            }
+                            None => {}
+                        }
+                    }
+                    ExplorerPrompt::Rename { target, input } => {
+                        let res = self
+                            .explorer
+                            .as_mut()
+                            .map(|ex| ex.rename_entry(&target, &input));
+                        match res {
+                            Some(Ok((old_path, new_path))) => {
+                                self.update_open_buffers_after_rename(&old_path, &new_path);
+                                let rel = self
+                                    .explorer
+                                    .as_ref()
+                                    .map(|ex| ex.relative_display(&new_path))
+                                    .unwrap_or_else(|| new_path.display().to_string());
+                                self.status_message = format!("Renamed to {rel}");
+                            }
+                            Some(Err(e)) => {
+                                self.status_message = format!("Rename failed: {e}");
+                            }
+                            None => {}
+                        }
+                    }
+                    ExplorerPrompt::Delete { target, input, .. } => {
+                        let confirmed =
+                            matches!(input.trim().to_ascii_lowercase().as_str(), "y" | "yes");
+                        if !confirmed {
+                            self.status_message = "Delete cancelled".into();
+                            return;
+                        }
+                        let name = self
+                            .explorer
+                            .as_ref()
+                            .map(|ex| ex.relative_display(&target))
+                            .unwrap_or_else(|| target.display().to_string());
+                        let res = self.explorer.as_mut().map(|ex| ex.delete_entry(&target));
+                        match res {
+                            Some(Ok(())) => {
+                                self.status_message = format!("Deleted {name}");
+                            }
+                            Some(Err(e)) => {
+                                self.status_message = format!("Delete failed: {e}");
+                            }
+                            None => {}
+                        }
+                    }
+                    ExplorerPrompt::Filter { input } => {
+                        if let Some(ex) = self.explorer.as_mut() {
+                            ex.filter = input;
+                            ex.refresh();
+                            self.status_message = if ex.filter.trim().is_empty() {
+                                "Explorer filter cleared".into()
+                            } else {
+                                format!(
+                                    "Explorer filter '{}' ({} matches)",
+                                    ex.filter,
+                                    ex.entries.len()
+                                )
+                            };
+                        }
+                    }
+                }
+            }
+            CtKeyCode::Backspace => {
+                if let Some(ex) = self.explorer.as_mut() {
+                    let is_filter = matches!(ex.prompt, Some(ExplorerPrompt::Filter { .. }));
+                    if let Some(prompt) = ex.prompt.as_mut() {
+                        prompt.input_mut().pop();
+                    }
+                    if is_filter {
+                        if let Some(ExplorerPrompt::Filter { input }) = &ex.prompt {
+                            ex.filter = input.clone();
+                        }
+                        ex.refresh();
+                    }
+                }
+            }
+            CtKeyCode::Char('u') if ctrl => {
+                if let Some(ex) = self.explorer.as_mut() {
+                    let is_filter = matches!(ex.prompt, Some(ExplorerPrompt::Filter { .. }));
+                    if let Some(prompt) = ex.prompt.as_mut() {
+                        prompt.input_mut().clear();
+                    }
+                    if is_filter {
+                        ex.filter.clear();
+                        ex.refresh();
+                    }
+                }
+            }
+            CtKeyCode::Char(c) if !ctrl => {
+                if let Some(ex) = self.explorer.as_mut() {
+                    let is_filter = matches!(ex.prompt, Some(ExplorerPrompt::Filter { .. }));
+                    if let Some(prompt) = ex.prompt.as_mut() {
+                        prompt.input_mut().push(c);
+                    }
+                    if is_filter {
+                        if let Some(ExplorerPrompt::Filter { input }) = &ex.prompt {
+                            ex.filter = input.clone();
+                        }
+                        ex.refresh();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn apply_effect(&mut self, effect: EditorEffect) {
         match effect {
             EditorEffect::StatusMessage(msg) => self.status_message = msg,
             EditorEffect::OpenFilePicker => {
                 self.picker = Some(PickerState::files(self.root_dir.clone()));
+            }
+            EditorEffect::ToggleFileExplorer => {
+                self.toggle_explorer();
+            }
+            EditorEffect::OpenFileExplorer { path } => {
+                self.open_explorer(path.as_deref().map(Path::new));
             }
             EditorEffect::OpenBufferPicker => {
                 self.picker = Some(PickerState::buffers(
@@ -771,6 +1433,11 @@ impl App {
                             }
                             client.did_save(&canonical, &text);
                         }
+                        if self.explorer_open {
+                            if let Some(ex) = self.explorer.as_mut() {
+                                ex.refresh();
+                            }
+                        }
                         self.status_message = format!("Written {}", canonical.display());
                         if quit {
                             match self.documents.iter().find(|d| d.is_modified()) {
@@ -796,7 +1463,12 @@ impl App {
                 }
             }
             EditorEffect::EditFile(p) => {
-                self.open_in_active_pane(Path::new(&p), None, None);
+                let target = normalize_path(Path::new(&p), &self.root_dir);
+                if target.is_dir() {
+                    self.open_explorer(Some(&target));
+                } else {
+                    self.open_in_active_pane(Path::new(&p), None, None);
+                }
             }
             EditorEffect::Reload { force } => {
                 if !force && self.active_doc().is_modified() {
@@ -847,7 +1519,12 @@ impl App {
                 self.active_pane = self.panes.len() - 1;
             }
             EditorEffect::WindowFocus(dir) => {
-                if self.panes.len() > 1 {
+                if dir == WindowDir::Left
+                    && self.explorer_open
+                    && (self.active_pane == 0 || self.split_axis == SplitAxis::Horizontal)
+                {
+                    self.explorer_focused = true;
+                } else if self.panes.len() > 1 {
                     match dir {
                         WindowDir::Left | WindowDir::Up => {
                             self.active_pane = self.active_pane.saturating_sub(1);
@@ -859,7 +1536,9 @@ impl App {
                 }
             }
             EditorEffect::WindowNext => {
-                if !self.panes.is_empty() {
+                if self.explorer_open && self.active_pane + 1 >= self.panes.len() {
+                    self.explorer_focused = true;
+                } else if !self.panes.is_empty() {
                     self.active_pane = (self.active_pane + 1) % self.panes.len();
                 }
             }
@@ -2051,6 +2730,99 @@ mod tests {
         assert!(!reloaded.lsp["python"].enabled);
         assert_eq!(reloaded.lsp["java"].command.as_deref(), Some("jdtls"));
         assert_eq!(reloaded.lsp["zig"].command.as_deref(), Some("zls"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explorer_opens_on_directory_cli_and_supports_tree_crud_and_splits() {
+        let dir = std::env::temp_dir().join(format!(
+            "velix-explorer-app-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("alpha.txt"), "hello alpha\n").unwrap();
+        std::fs::write(dir.join("sub/beta.txt"), "hello beta\n").unwrap();
+
+        // Launching with a directory opens and focuses the explorer at that directory
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut app = App::new(dir.clone(), &[dir.clone()], tx).unwrap();
+        assert!(app.explorer_open);
+        assert!(app.explorer_focused);
+
+        // Entries: ["sub", "alpha.txt"]
+        assert_eq!(app.explorer.as_ref().unwrap().entries[0].name, "sub");
+        assert_eq!(app.explorer.as_ref().unwrap().entries[1].name, "alpha.txt");
+
+        // Expand `sub` with `l`, move down to `beta.txt`, open with Enter
+        app.handle_crossterm_key(CtKeyEvent::new(CtKeyCode::Char('l'), KeyModifiers::NONE));
+        app.handle_crossterm_key(CtKeyEvent::new(CtKeyCode::Char('j'), KeyModifiers::NONE));
+        app.handle_crossterm_key(CtKeyEvent::new(CtKeyCode::Enter, KeyModifiers::NONE));
+        assert!(!app.explorer_focused);
+        assert!(app.explorer_open);
+        assert_eq!(app.active_doc().text.to_string(), "hello beta\n");
+
+        // Return focus to explorer with `<C-w>h`
+        app.handle_crossterm_key(CtKeyEvent::new(CtKeyCode::Char('w'), KeyModifiers::CONTROL));
+        app.handle_crossterm_key(CtKeyEvent::new(CtKeyCode::Char('h'), KeyModifiers::NONE));
+        assert!(app.explorer_focused);
+
+        // Rename `beta.txt` -> `gamma.txt` and verify open buffer path updates
+        app.handle_crossterm_key(CtKeyEvent::new(CtKeyCode::Char('r'), KeyModifiers::NONE));
+        app.handle_crossterm_key(CtKeyEvent::new(CtKeyCode::Char('u'), KeyModifiers::CONTROL));
+        for ch in "gamma.txt".chars() {
+            app.handle_crossterm_key(CtKeyEvent::new(CtKeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_crossterm_key(CtKeyEvent::new(CtKeyCode::Enter, KeyModifiers::NONE));
+        assert!(dir.join("sub/gamma.txt").exists());
+        assert!(!dir.join("sub/beta.txt").exists());
+        assert!(app
+            .active_doc()
+            .path
+            .as_ref()
+            .unwrap()
+            .ends_with("sub/gamma.txt"));
+
+        // Create a new file `notes.txt` in `sub/` via `a`
+        app.handle_crossterm_key(CtKeyEvent::new(CtKeyCode::Char('a'), KeyModifiers::NONE));
+        for ch in "notes.txt".chars() {
+            app.handle_crossterm_key(CtKeyEvent::new(CtKeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_crossterm_key(CtKeyEvent::new(CtKeyCode::Enter, KeyModifiers::NONE));
+        assert!(dir.join("sub/notes.txt").exists());
+        assert!(!app.explorer_focused);
+        assert!(app
+            .active_doc()
+            .path
+            .as_ref()
+            .unwrap()
+            .ends_with("sub/notes.txt"));
+
+        // Focus explorer via `<Space>E`, delete `notes.txt` with `d` + `y` + Enter
+        app.handle_crossterm_key(CtKeyEvent::new(CtKeyCode::Char(' '), KeyModifiers::NONE));
+        app.handle_crossterm_key(CtKeyEvent::new(CtKeyCode::Char('E'), KeyModifiers::NONE));
+        assert!(app.explorer_focused);
+        assert_eq!(
+            app.explorer.as_ref().unwrap().selected_entry().unwrap().name,
+            "notes.txt"
+        );
+        app.handle_crossterm_key(CtKeyEvent::new(CtKeyCode::Char('d'), KeyModifiers::NONE));
+        app.handle_crossterm_key(CtKeyEvent::new(CtKeyCode::Char('y'), KeyModifiers::NONE));
+        app.handle_crossterm_key(CtKeyEvent::new(CtKeyCode::Enter, KeyModifiers::NONE));
+        assert!(!dir.join("sub/notes.txt").exists());
+
+        // Open `alpha.txt` in a vertical split via `v`
+        app.handle_crossterm_key(CtKeyEvent::new(CtKeyCode::Char('G'), KeyModifiers::NONE));
+        app.handle_crossterm_key(CtKeyEvent::new(CtKeyCode::Char('v'), KeyModifiers::NONE));
+        assert_eq!(app.panes.len(), 2);
+        assert!(!app.explorer_focused);
+        assert_eq!(app.active_doc().text.to_string(), "hello alpha\n");
+
+        // Toggle explorer closed with `<Space>e`
+        app.handle_crossterm_key(CtKeyEvent::new(CtKeyCode::Char(' '), KeyModifiers::NONE));
+        app.handle_crossterm_key(CtKeyEvent::new(CtKeyCode::Char('e'), KeyModifiers::NONE));
+        assert!(!app.explorer_open);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

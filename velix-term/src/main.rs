@@ -1,6 +1,7 @@
 mod app;
 mod clipboard;
 mod config;
+mod explorer;
 mod picker;
 mod theme;
 mod ui;
@@ -35,13 +36,13 @@ const DISK_POLL_INTERVAL: Duration = Duration::from_millis(500);
 fn print_help() {
     println!(
         "velix {} — Vim modal editing powered by a Helix engine\n\n\
-         USAGE:\n    velix [FILES...]\n\n\
+         USAGE:\n    velix [FILES_OR_DIRS...]\n\n\
          OPTIONS:\n    -h, --help       Show this help\n    -v, --version    Show version\n    --init-config    Create default ~/.config/velix/config.toml if missing\n\n\
          HIGHLIGHTS:\n    \
          • Vim Verb→Motion grammar (dw, ci\", 3dd, ., registers, Visual/V-Line/V-Block, Ex :%s)\n    \
          • Helix Rope + Transactional Multi-Cursor engine (<C-n>, <A-j/k>, Visual s/S regex)\n    \
          • Tree-sitter highlighting & AST text objects (daf/cif, dac/cic, <A-o>/<A-i>, ]f/[f)\n    \
-         • Built-in fuzzy picker (<Space>f/b///s/d), Which-Key, splits (<C-w>), & async LSP",
+         • Built-in file explorer (<Space>e / :Ex), fuzzy picker (<Space>f/b///s/d), splits, & async LSP",
         env!("CARGO_PKG_VERSION")
     );
 }

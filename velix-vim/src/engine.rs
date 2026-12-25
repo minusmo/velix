@@ -22,6 +22,8 @@ pub enum WindowDir {
 pub enum EditorEffect {
     StatusMessage(String),
     OpenFilePicker,
+    ToggleFileExplorer,
+    OpenFileExplorer { path: Option<String> },
     OpenBufferPicker,
     OpenGrepPicker,
     OpenDiagnosticsPicker,
@@ -333,6 +335,8 @@ impl VimEngine {
                 PrefixKey::Space => Some((
                     "Space (Helix Leader)",
                     vec![
+                        ("e", "Toggle file explorer"),
+                        ("E", "Focus file explorer (reveal)"),
                         ("f", "Fuzzy file picker"),
                         ("b", "Buffer picker"),
                         ("/", "Global grep search"),
@@ -961,6 +965,7 @@ impl VimEngine {
                 effects.push(EditorEffect::SetOption { name, value });
             }
             ExCommand::Theme(name) => effects.push(EditorEffect::SetTheme(name)),
+            ExCommand::Explore { path } => effects.push(EditorEffect::OpenFileExplorer { path }),
             ExCommand::LspInfo => effects.push(EditorEffect::LspInfo),
             ExCommand::Help => effects.push(EditorEffect::OpenHelp),
             ExCommand::Unknown(msg) => {
@@ -1781,6 +1786,8 @@ impl VimEngine {
             PrefixKey::Space => {
                 self.pending.clear();
                 match c {
+                    'e' => effects.push(EditorEffect::ToggleFileExplorer),
+                    'E' => effects.push(EditorEffect::OpenFileExplorer { path: None }),
                     'f' => effects.push(EditorEffect::OpenFilePicker),
                     'b' => effects.push(EditorEffect::OpenBufferPicker),
                     '/' => effects.push(EditorEffect::OpenGrepPicker),

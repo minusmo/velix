@@ -2,6 +2,16 @@
 
 이 프로젝트의 주요 변경 사항을 기록합니다. 버전은 [Semantic Versioning](https://semver.org/lang/ko/)을 따릅니다.
 
+## [0.1.0-alpha.10] - 2026-12-25
+
+### 추가
+
+- **내장 사이드바 파일 익스플로러 (`<Space>e` / `<Space>E` / `:Ex`)**
+  - `<Space>e`로 좌측 트리 사이드바를 토글하고, `<Space>E` 또는 `:Ex`/`:Explore`/`:E [경로]`로 포커스하며 현재 열린 파일 위치로 자동 펼칩니다.
+  - `velix .`, `velix <폴더>`, `:e <폴더>`처럼 디렉터리를 직접 열면 자동으로 해당 폴더에서 파일 익스플로러가 열립니다.
+  - Vim 스타일 탐색(`j`/`k`, `gg`/`G`, `<C-d>`/`<C-u>`, `h`/`l`/`Enter`/`Space`), 파일 미리보기(`p`), 수직·수평 분할 열기(`v`/`s`), 창 전환(`<C-w>h`/`l`/`w`, `Esc`)을 지원합니다.
+  - 파일·폴더 생성(`a`, `/`로 끝나면 폴더), 이름 변경(`r`, 열린 버퍼 경로 및 LSP 동기화), 삭제 확인(`d` + `y`), 실시간 필터(`/`), 숨김 파일 토글(`H`/`.`), 새로고침(`R`), 경로 복사(`y`/`Y`), 루트 이동(`-`/`C`), 사이드바 너비 조절(`<`/`>`)을 지원합니다.
+
 ## [0.1.0-alpha.9] - 2026-12-25
 
 ### 추가
@@ -145,6 +155,7 @@
 - TypeScript 파일은 JavaScript 문법으로 강조합니다.
 - 사전 빌드 바이너리는 macOS(Apple Silicon)만 제공합니다. Linux와 Windows에서는 테스트하지 않았습니다.
 
+[0.1.0-alpha.10]: https://github.com/minusmo/velix/compare/v0.1.0-alpha.9...v0.1.0-alpha.10
 [0.1.0-alpha.9]: https://github.com/minusmo/velix/compare/v0.1.0-alpha.8...v0.1.0-alpha.9
 [0.1.0-alpha.8]: https://github.com/minusmo/velix/compare/v0.1.0-alpha.7...v0.1.0-alpha.8
 [0.1.0-alpha.7]: https://github.com/minusmo/velix/compare/v0.1.0-alpha.6...v0.1.0-alpha.7
