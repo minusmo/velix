@@ -39,7 +39,9 @@ pub enum EditorEffect {
     NextDiagnostic,
     PrevDiagnostic,
     Save { path: Option<String>, quit: bool, force: bool },
+    SaveAll { quit: bool, force: bool },
     Quit { force: bool },
+    QuitAll { force: bool },
     EditFile(String),
     Reload { force: bool },
     /// Feed these keys back one at a time through `VimEngine::replay_key`.
@@ -925,9 +927,16 @@ impl VimEngine {
             ExCommand::Write { path, force } => {
                 effects.push(EditorEffect::Save { path, quit: false, force })
             }
+            ExCommand::WriteAll { force } => {
+                effects.push(EditorEffect::SaveAll { quit: false, force })
+            }
             ExCommand::Quit { force } => effects.push(EditorEffect::Quit { force }),
+            ExCommand::QuitAll { force } => effects.push(EditorEffect::QuitAll { force }),
             ExCommand::WriteQuit { path, force } => {
                 effects.push(EditorEffect::Save { path, quit: true, force })
+            }
+            ExCommand::WriteQuitAll { force } => {
+                effects.push(EditorEffect::SaveAll { quit: true, force })
             }
             ExCommand::Edit { path } => effects.push(EditorEffect::EditFile(path)),
             ExCommand::Reload { force } => effects.push(EditorEffect::Reload { force }),

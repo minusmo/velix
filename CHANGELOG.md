@@ -2,6 +2,19 @@
 
 이 프로젝트의 주요 변경 사항을 기록합니다. 버전은 [Semantic Versioning](https://semver.org/lang/ko/)을 따릅니다.
 
+## [0.1.0-alpha.12] - 2026-12-25
+
+### 추가
+
+- **다중 버퍼 일괄 저장·종료 Ex 명령 (`:wa` / `:qa` / `:wqa`)**
+  - `:wa` / `:wall` (`!`로 디스크 충돌 강제 덮어쓰기): 수정된 모든 버퍼를 한 번에 저장합니다 (LSP `didSave` 알림 및 익스플로러 새로고침 연동).
+  - `:wqa` / `:wqall` / `:xa` / `:xall` (`!`로 강제 저장): 수정된 모든 버퍼를 저장하고 분할 창 여부와 관계없이 에디터 전체를 종료합니다. 이름 없는 수정 버퍼나 디스크 충돌이 있으면 종료하지 않고 오류를 표시합니다.
+  - `:qa` / `:qall` (`!`로 미저장 변경 폐기): 분할 창 여부와 관계없이 에디터 전체를 종료합니다.
+
+### 변경
+
+- 분할 창이 여러 개 열려 있을 때 `:q`와 `:wq`는 Vim과 동일하게 현재 분할 창만 닫고, 마지막 창일 때 에디터를 종료합니다.
+
 ## [0.1.0-alpha.11] - 2026-12-25
 
 ### 추가
@@ -164,6 +177,7 @@
 - TypeScript 파일은 JavaScript 문법으로 강조합니다.
 - 사전 빌드 바이너리는 macOS(Apple Silicon)만 제공합니다. Linux와 Windows에서는 테스트하지 않았습니다.
 
+[0.1.0-alpha.12]: https://github.com/minusmo/velix/compare/v0.1.0-alpha.11...v0.1.0-alpha.12
 [0.1.0-alpha.11]: https://github.com/minusmo/velix/compare/v0.1.0-alpha.10...v0.1.0-alpha.11
 [0.1.0-alpha.10]: https://github.com/minusmo/velix/compare/v0.1.0-alpha.9...v0.1.0-alpha.10
 [0.1.0-alpha.9]: https://github.com/minusmo/velix/compare/v0.1.0-alpha.8...v0.1.0-alpha.9

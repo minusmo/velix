@@ -1460,24 +1460,137 @@ impl App {
                         }
                         self.status_message = format!("Written {}", canonical.display());
                         if quit {
-                            match self.documents.iter().find(|d| d.is_modified()) {
-                                Some(unsaved) => {
-                                    let message = format!(
-                                        "Written, but {} has unsaved changes (:bn then :w, or :q! to discard)",
-                                        unsaved.display_name()
-                                    );
-                                    self.fail(message);
+                            if self.panes.len() > 1 {
+                                self.panes.remove(self.active_pane);
+                                if self.active_pane >= self.panes.len() {
+                                    self.active_pane = self.panes.len() - 1;
                                 }
-                                None => self.should_quit = true,
+                            } else {
+                                match self.documents.iter().find(|d| d.is_modified()) {
+                                    Some(unsaved) => {
+                                        let message = format!(
+                                            "Written, but {} has unsaved changes (:wqa to save all, or :qa! to discard)",
+                                            unsaved.display_name()
+                                        );
+                                        self.fail(message);
+                                    }
+                                    None => self.should_quit = true,
+                                }
                             }
                         }
                     }
                     Err(e) => self.fail(format!("Save error: {e}")),
                 }
             }
+            EditorEffect::SaveAll { quit, force } => {
+                let modified_ids: Vec<DocumentId> = self
+                    .documents
+                    .iter()
+                    .filter(|d| d.is_modified())
+                    .map(|d| d.id)
+                    .collect();
+
+                let mut written = 0usize;
+                let mut last_saved: Option<PathBuf> = None;
+                let mut first_error: Option<String> = None;
+
+                for id in modified_ids {
+                    let check = {
+                        let Some(doc) = self.doc_by_id_mut(id) else {
+                            continue;
+                        };
+                        if doc.path.is_none() {
+                            Err("No file name for [No Name] (use :w <filename> or :qa! to discard)".to_string())
+                        } else if !force && doc.check_disk() == DiskStatus::Changed {
+                            Err(conflict_message(doc))
+                        } else {
+                            Ok(())
+                        }
+                    };
+                    if let Err(msg) = check {
+                        if first_error.is_none() {
+                            first_error = Some(msg);
+                        }
+                        continue;
+                    }
+                    let save_res = match self.doc_by_id_mut(id) {
+                        Some(doc) => doc.save(None),
+                        None => continue,
+                    };
+                    match save_res {
+                        Ok(saved_path) => {
+                            let canonical = normalize_path(&saved_path, &self.root_dir);
+                            let (lang, version, text) = {
+                                let Some(doc) = self.doc_by_id_mut(id) else {
+                                    continue;
+                                };
+                                doc.path = Some(canonical.clone());
+                                (doc.language, doc.version, doc.text.to_string())
+                            };
+                            if let Some(client) = self.lsp.ensure_client(lang, Some(&canonical)) {
+                                if !client.is_open(&canonical) {
+                                    client.did_open(
+                                        &canonical,
+                                        lang.lsp_language_id_for_path(&canonical),
+                                        version,
+                                        &text,
+                                    );
+                                }
+                                client.did_save(&canonical, &text);
+                            }
+                            written += 1;
+                            last_saved = Some(canonical);
+                        }
+                        Err(e) => {
+                            let name = self
+                                .doc_by_id(id)
+                                .map(|d| d.display_name())
+                                .unwrap_or_else(|| "[No Name]".to_string());
+                            if first_error.is_none() {
+                                first_error = Some(format!("Save error ({name}): {e}"));
+                            }
+                        }
+                    }
+                }
+
+                if written > 0 && self.explorer_open {
+                    if let Some(ex) = self.explorer.as_mut() {
+                        ex.refresh();
+                    }
+                }
+
+                if let Some(err) = first_error {
+                    if written > 0 {
+                        self.fail(format!("Written {written} buffer(s), but failed: {err}"));
+                    } else {
+                        self.fail(err);
+                    }
+                } else {
+                    self.status_message = match (written, last_saved) {
+                        (0, _) => "All buffers already saved".into(),
+                        (1, Some(p)) => format!("Written {}", p.display()),
+                        (n, _) => format!("Written {n} buffers"),
+                    };
+                    if quit {
+                        self.should_quit = true;
+                    }
+                }
+            }
             EditorEffect::Quit { force } => {
+                if self.panes.len() > 1 {
+                    self.panes.remove(self.active_pane);
+                    if self.active_pane >= self.panes.len() {
+                        self.active_pane = self.panes.len() - 1;
+                    }
+                } else if !force && self.documents.iter().any(|d| d.is_modified()) {
+                    self.fail("Unsaved changes exist! Use :w/:wqa to save or :q!/:qa! to force quit.");
+                } else {
+                    self.should_quit = true;
+                }
+            }
+            EditorEffect::QuitAll { force } => {
                 if !force && self.documents.iter().any(|d| d.is_modified()) {
-                    self.fail("Unsaved changes exist! Use :w to save or :q! to force quit.");
+                    self.fail("Unsaved changes exist! Use :wqa to save all or :qa! to force quit.");
                 } else {
                     self.should_quit = true;
                 }
@@ -2927,5 +3040,80 @@ mod tests {
         assert!(restarted.explorer_focused);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wall_wqall_and_qall_handle_multiple_buffers_and_splits() {
+        let mut f = Fixture::new("wqall", &[("a.txt", "aaa\n"), ("b.txt", "bbb\n")]);
+
+        // Edit both buffers, `:wa` saves both without quitting
+        f.keys("x:bn\nx:wa\n");
+        assert_eq!(f.read("a.txt"), "aa\n");
+        assert_eq!(f.read("b.txt"), "bb\n");
+        assert!(!f.app.should_quit);
+
+        // Open a vertical split, edit both buffers again, `:wqall` saves both and exits
+        f.app.handle_crossterm_key(CtKeyEvent::new(CtKeyCode::Char('w'), KeyModifiers::CONTROL));
+        f.app.handle_crossterm_key(CtKeyEvent::new(CtKeyCode::Char('v'), KeyModifiers::NONE));
+        assert_eq!(f.app.panes.len(), 2);
+        f.keys("x:bn\nx:wqall\n");
+        assert_eq!(f.read("a.txt"), "a\n");
+        assert_eq!(f.read("b.txt"), "b\n");
+        assert!(f.app.should_quit);
+    }
+
+    #[test]
+    fn wqall_refuses_disk_conflict_until_forced_and_refuses_unnamed_buffer() {
+        let mut f = Fixture::new("wqall-conflict", &[("a.txt", "aaa\n"), ("b.txt", "bbb\n")]);
+        f.keys("x:bn\nx");
+        // Externally modify a.txt on disk
+        fs::write(f.dir.join("a.txt"), "external\n").unwrap();
+
+        f.keys(":wqall\n");
+        assert!(!f.app.should_quit, "conflict on a.txt must block :wqall");
+        assert_eq!(f.read("a.txt"), "external\n");
+        assert_eq!(f.read("b.txt"), "bb\n");
+
+        // `:wqall!` overwrites disk conflict and exits
+        f.keys(":wqall!\n");
+        assert!(f.app.should_quit);
+        assert_eq!(f.read("a.txt"), "aa\n");
+
+        // Modified unnamed scratch buffer cannot be written by `:wqa`
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut scratch = App::new(f.dir.clone(), &[], tx).unwrap();
+        for ch in "ihello".chars() {
+            scratch.handle_crossterm_key(CtKeyEvent::new(CtKeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        scratch.handle_crossterm_key(CtKeyEvent::new(CtKeyCode::Esc, KeyModifiers::NONE));
+        for ch in ":wqa".chars() {
+            scratch.handle_crossterm_key(CtKeyEvent::new(CtKeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        scratch.handle_crossterm_key(CtKeyEvent::new(CtKeyCode::Enter, KeyModifiers::NONE));
+        assert!(!scratch.should_quit);
+        assert!(scratch.status_message.contains("No file name"));
+    }
+
+    #[test]
+    fn quit_closes_split_while_qall_exits_entire_editor() {
+        let mut f = Fixture::new("qall-splits", &[("a.txt", "aaa\n"), ("b.txt", "bbb\n")]);
+        f.app.handle_crossterm_key(CtKeyEvent::new(CtKeyCode::Char('w'), KeyModifiers::CONTROL));
+        f.app.handle_crossterm_key(CtKeyEvent::new(CtKeyCode::Char('v'), KeyModifiers::NONE));
+        assert_eq!(f.app.panes.len(), 2);
+
+        // `:q` closes just the split, keeping the editor open
+        f.keys(":q\n");
+        assert_eq!(f.app.panes.len(), 1);
+        assert!(!f.app.should_quit);
+
+        // Split again and modify a buffer: `:qa` refuses, `:qa!` exits everything
+        f.app.handle_crossterm_key(CtKeyEvent::new(CtKeyCode::Char('w'), KeyModifiers::CONTROL));
+        f.app.handle_crossterm_key(CtKeyEvent::new(CtKeyCode::Char('v'), KeyModifiers::NONE));
+        f.keys("x:qa\n");
+        assert!(!f.app.should_quit);
+        assert_eq!(f.app.panes.len(), 2);
+
+        f.keys(":qa!\n");
+        assert!(f.app.should_quit);
     }
 }

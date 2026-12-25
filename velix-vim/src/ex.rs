@@ -1,8 +1,11 @@
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExCommand {
     Write { path: Option<String>, force: bool },
+    WriteAll { force: bool },
     Quit { force: bool },
+    QuitAll { force: bool },
     WriteQuit { path: Option<String>, force: bool },
+    WriteQuitAll { force: bool },
     Edit { path: String },
     Reload { force: bool },
     BufferNext,
@@ -52,12 +55,23 @@ pub fn parse_ex_command(input: &str) -> ExCommand {
             path: arg.map(ToString::to_string),
             force: cmd.ends_with('!'),
         },
+        "wa" | "wall" | "wa!" | "wall!" => ExCommand::WriteAll {
+            force: cmd.ends_with('!'),
+        },
         "q" | "quit" => ExCommand::Quit { force: false },
         "q!" | "quit!" => ExCommand::Quit { force: true },
+        "qa" | "qall" | "qa!" | "qall!" => ExCommand::QuitAll {
+            force: cmd.ends_with('!'),
+        },
         "wq" | "x" | "xit" | "wq!" | "x!" | "xit!" => ExCommand::WriteQuit {
             path: arg.map(ToString::to_string),
             force: cmd.ends_with('!'),
         },
+        "wqa" | "wqall" | "xa" | "xall" | "wqa!" | "wqall!" | "xa!" | "xall!" => {
+            ExCommand::WriteQuitAll {
+                force: cmd.ends_with('!'),
+            }
+        }
         "e" | "edit" | "e!" | "edit!" => match arg {
             Some(p) => ExCommand::Edit {
                 path: p.to_string(),
@@ -166,5 +180,14 @@ mod tests {
                 path: Some("src".into())
             }
         );
+        assert_eq!(parse_ex_command("wa"), ExCommand::WriteAll { force: false });
+        assert_eq!(parse_ex_command("wall!"), ExCommand::WriteAll { force: true });
+        assert_eq!(parse_ex_command("qa"), ExCommand::QuitAll { force: false });
+        assert_eq!(parse_ex_command("qall!"), ExCommand::QuitAll { force: true });
+        assert_eq!(parse_ex_command("wqa"), ExCommand::WriteQuitAll { force: false });
+        assert_eq!(parse_ex_command("wqall"), ExCommand::WriteQuitAll { force: false });
+        assert_eq!(parse_ex_command("wqall!"), ExCommand::WriteQuitAll { force: true });
+        assert_eq!(parse_ex_command("xa"), ExCommand::WriteQuitAll { force: false });
+        assert_eq!(parse_ex_command("xall!"), ExCommand::WriteQuitAll { force: true });
     }
 }
