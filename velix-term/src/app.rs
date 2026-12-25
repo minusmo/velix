@@ -150,8 +150,10 @@ impl App {
         Ok(app)
     }
 
-    /// Attach a config file path, loading and applying any persisted settings from it.
+    /// Attach a config file path, creating a default config file if missing,
+    /// then loading and applying any persisted settings from it.
     pub fn load_config(&mut self, path: PathBuf) {
+        let init_err = Config::ensure_default_file(&path).err();
         match Config::load(&path) {
             Ok(cfg) => {
                 if let Some(theme) = Theme::by_name(&cfg.theme) {
@@ -163,6 +165,10 @@ impl App {
                 self.options.inline_diagnostics = cfg.diagnostics;
                 self.options.scrolloff = cfg.scrolloff;
                 self.vim.tabstop = cfg.tabstop.clamp(1, 16);
+                if let Some(e) = init_err {
+                    self.status_message =
+                        format!("Failed to create default config ({}): {e}", path.display());
+                }
             }
             Err(e) => {
                 self.status_message = format!("Config error ({}): {e}", path.display());
@@ -1917,7 +1923,9 @@ mod tests {
     fn options_and_theme_persist_across_restarts_via_config_toml() {
         let mut f = Fixture::new("config-persist", &[("a.txt", "hello\n")]);
         let cfg_path = f.dir.join("config/velix/config.toml");
+        assert!(!cfg_path.exists());
         f.app.load_config(cfg_path.clone());
+        assert!(cfg_path.exists());
         assert!(f.app.vim.registers.unnamed_clipboard);
         assert_eq!(f.app.theme.name, "monochrome");
 

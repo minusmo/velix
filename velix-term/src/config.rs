@@ -1,8 +1,35 @@
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
+
+/// Default `~/.config/velix/config.toml` written automatically on first launch
+/// (or via `velix --init-config`) when no config file exists yet.
+pub const DEFAULT_CONFIG_TOML: &str = "\
+# Velix configuration (~/.config/velix/config.toml)
+# Changes made with :set or :theme are saved here automatically.
+
+# Color theme: \"monochrome\", \"catppuccin\", \"tokyonight\", \"gruvbox\", \"helix\"
+theme = \"monochrome\"
+
+# System clipboard sync: \"unnamedplus\" (or \"unnamed\") enables sync; \"\" disables
+clipboard = \"unnamedplus\"
+
+# Show line numbers and relative line numbers
+number = true
+relativenumber = true
+
+# Show inline LSP diagnostics
+diagnostics = true
+
+# Tab width (1..=16)
+tabstop = 4
+
+# Minimum lines to keep visible above and below the cursor
+scrolloff = 5
+";
 
 fn default_theme() -> String {
     "monochrome".to_string()
@@ -74,6 +101,33 @@ impl Config {
         Ok(cfg)
     }
 
+    /// Create a default `config.toml` at `path` if it does not already exist.
+    ///
+    /// Returns `Ok(true)` if the file was newly created, or `Ok(false)` if a
+    /// file (or symlink) already existed. Never overwrites existing files.
+    pub fn ensure_default_file(path: &Path) -> Result<bool> {
+        if path.exists() {
+            return Ok(false);
+        }
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+        {
+            Ok(mut file) => {
+                file.write_all(DEFAULT_CONFIG_TOML.as_bytes())?;
+                Ok(true)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     pub fn save(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -107,6 +161,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn default_template_parses_to_default_config() {
+        let parsed: Config = toml::from_str(DEFAULT_CONFIG_TOML).unwrap();
+        assert_eq!(parsed, Config::default());
+    }
+
+    #[test]
     fn missing_file_loads_defaults_with_unnamedplus() {
         let dir = std::env::temp_dir().join(format!("velix-cfg-missing-{}", std::process::id()));
         let path = dir.join("config.toml");
@@ -114,6 +174,28 @@ mod tests {
         assert_eq!(cfg, Config::default());
         assert_eq!(cfg.theme, "monochrome");
         assert!(cfg.unnamed_clipboard());
+    }
+
+    #[test]
+    fn ensure_default_file_creates_once_and_never_overwrites() {
+        let dir = std::env::temp_dir().join(format!("velix-cfg-init-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("velix").join("config.toml");
+
+        assert!(Config::ensure_default_file(&path).unwrap());
+        assert!(path.exists());
+        assert_eq!(fs::read_to_string(&path).unwrap(), DEFAULT_CONFIG_TOML);
+        assert_eq!(Config::load(&path).unwrap(), Config::default());
+
+        // Custom content (including comments or invalid TOML) must never be overwritten
+        fs::write(&path, "# user config\ntheme = \"gruvbox\"\n").unwrap();
+        assert!(!Config::ensure_default_file(&path).unwrap());
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "# user config\ntheme = \"gruvbox\"\n"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

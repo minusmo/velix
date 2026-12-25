@@ -2,6 +2,14 @@
 
 이 프로젝트의 주요 변경 사항을 기록합니다. 버전은 [Semantic Versioning](https://semver.org/lang/ko/)을 따릅니다.
 
+## [0.1.0-alpha.8] - 2026-12-25
+
+### 추가
+
+- **기본 설정 파일 자동 생성 (`~/.config/velix/config.toml`)**
+  - `velix` 첫 실행 시 `~/.config/velix/config.toml` (또는 `$XDG_CONFIG_HOME/velix/config.toml`)이 없으면 주석이 포함된 기본 설정 파일을 자동으로 생성합니다. 기존 설정 파일이나 심볼릭 링크가 이미 있는 경우에는 절대 덮어쓰지 않습니다.
+  - 에디터를 열지 않고 바로 기본 설정 파일을 생성할 수 있는 `velix --init-config` CLI 옵션을 추가했습니다.
+
 ## [0.1.0-alpha.7] - 2026-12-25
 
 ### 수정
@@ -126,6 +134,7 @@
 - TypeScript 파일은 JavaScript 문법으로 강조합니다.
 - 사전 빌드 바이너리는 macOS(Apple Silicon)만 제공합니다. Linux와 Windows에서는 테스트하지 않았습니다.
 
+[0.1.0-alpha.8]: https://github.com/minusmo/velix/compare/v0.1.0-alpha.7...v0.1.0-alpha.8
 [0.1.0-alpha.7]: https://github.com/minusmo/velix/compare/v0.1.0-alpha.6...v0.1.0-alpha.7
 [0.1.0-alpha.6]: https://github.com/minusmo/velix/compare/v0.1.0-alpha.5...v0.1.0-alpha.6
 [0.1.0-alpha.5]: https://github.com/minusmo/velix/compare/v0.1.0-alpha.4...v0.1.0-alpha.5

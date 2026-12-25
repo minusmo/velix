@@ -36,7 +36,7 @@ fn print_help() {
     println!(
         "velix {} — Vim modal editing powered by a Helix engine\n\n\
          USAGE:\n    velix [FILES...]\n\n\
-         OPTIONS:\n    -h, --help       Show this help\n    -v, --version    Show version\n\n\
+         OPTIONS:\n    -h, --help       Show this help\n    -v, --version    Show version\n    --init-config    Create default ~/.config/velix/config.toml if missing\n\n\
          HIGHLIGHTS:\n    \
          • Vim Verb→Motion grammar (dw, ci\", 3dd, ., registers, Visual/V-Line/V-Block, Ex :%s)\n    \
          • Helix Rope + Transactional Multi-Cursor engine (<C-n>, <A-j/k>, Visual s/S regex)\n    \
@@ -58,6 +58,19 @@ async fn main() -> Result<()> {
             }
             "-v" | "--version" => {
                 println!("velix {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
+            "--init-config" => {
+                let path = config::default_config_path().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Could not determine config path (HOME/XDG_CONFIG_HOME is not set)"
+                    )
+                })?;
+                if config::Config::ensure_default_file(&path)? {
+                    println!("Created default config at {}", path.display());
+                } else {
+                    println!("Config already exists at {}", path.display());
+                }
                 return Ok(());
             }
             _ => files.push(PathBuf::from(arg)),

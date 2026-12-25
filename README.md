@@ -23,15 +23,17 @@
   - `nucleo-matcher`(Helix의 퍼지 매처) + `ignore` 기반 파일 피커 / 버퍼 피커 / 실시간 전역 Grep / AST 심볼 피커 / 진단 피커 + 실시간 미리보기
   - 수직/수평 화면 분할(`<C-w>v`, `<C-w>s`, `<C-w>h/j/k/l`, `<C-w>q`), Which-Key 팝업, 인라인 진단 가상 텍스트, 5종 True-Color 테마(기본: `monochrome`, 외 `catppuccin`, `tokyonight`, `gruvbox`, `helix`)
 
-> **알파 버전 (0.1.0-alpha.7)** — 아직 안정 버전이 아닙니다. 버전 관리 중인 파일에서 사용하기를 권장하며, 미지원 기능은 [CHANGELOG의 알려진 제한](CHANGELOG.md#알려진-제한)을 확인하세요.
+> **알파 버전 (0.1.0-alpha.8)** — 아직 안정 버전이 아닙니다. 버전 관리 중인 파일에서 사용하기를 권장하며, 미지원 기능은 [CHANGELOG의 알려진 제한](CHANGELOG.md#알려진-제한)을 확인하세요.
 
 ## 설치
 
 **소스에서 설치** (macOS / Linux — Rust와 C 컴파일러 필요)
 
 ```bash
-cargo install --locked --git https://github.com/minusmo/velix --tag v0.1.0-alpha.7 velix-term
+cargo install --locked --git https://github.com/minusmo/velix --tag v0.1.0-alpha.8 velix-term
 ```
+
+`velix`를 처음 실행하면 `~/.config/velix/config.toml` (또는 `$XDG_CONFIG_HOME/velix/config.toml`)이 없을 때 기본 설정 파일이 자동으로 생성됩니다. 에디터를 열지 않고 미리 생성하려면 `velix --init-config`를 실행하면 됩니다.
 
 ## 빌드 및 실행
 
