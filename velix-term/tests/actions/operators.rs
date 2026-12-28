@@ -111,7 +111,10 @@ crate::cases! {
     equals_takes_its_text_object_and_does_nothing ["normal:=", "operator:ip"] "|b\n  a\n", "=ip" => "|b\n  a\n";
     double_equals_does_nothing ["operator:="] "|b\n  a\n", "==" => "|b\n  a\n";
     equals_takes_its_search_and_does_nothing ["normal:=", "operator:/"] "|b\n  a\n", "=/a<CR>" => "|b\n  a\n";
-    equals_is_not_repeated ["normal:=", "normal:."] "|abc\n", "x==." => "|c\n";
+    an_unsupported_operator_is_not_repeated ["normal:=", "normal:gc", "normal:."] "|abc\n", "x==gcc." => "|c\n";
+    a_motion_after_an_unsupported_operator_moves ["normal:gc", "normal:w"] "|one two\n", "gccw" => "one |two\n";
+    a_shell_filter_takes_its_command ["normal:!", "operator:ip", "command:<CR>"] "|b\na\n", "!ipsort<CR>" => "|b\na\n";
+    a_shell_filter_can_be_given_up ["operator:!", "command:<Esc>"] "|b c\n", "!!so<Esc>w" => "b |c\n";
 
     delete_inside_a_word ["operator:iw"] "foo.b|ar baz", "diw" => "foo.| baz";
     delete_around_a_word ["operator:aw"] "one t|wo three", "daw" => "one |three";
@@ -284,14 +287,35 @@ crate::scenarios! {
         assert_eq!(ed.state(), "|one two\n");
     }
 
-    ["normal:=", "operator:=", "operator:ip"]
-    fn equals_says_that_it_is_not_supported() {
-        for keys in ["==", "=j", "=ip", "=G", "=/b<CR>"] {
-            let mut ed = Editor::new("|a\nb\n");
+    [
+        "normal:=", "normal:gq", "normal:gw", "normal:gc", "normal:g?", "normal:zf",
+        "operator:=", "operator:q", "operator:w", "operator:c", "operator:?",
+    ]
+    fn an_unsupported_operator_takes_its_motion_and_says_so() {
+        for (operator, doubled) in
+            [("=", "="), ("gq", "q"), ("gw", "w"), ("gc", "c"), ("g?", "?"), ("zf", "fb")]
+        {
+            for motion in [doubled, "j", "ip", "G", "/b<CR>"] {
+                let mut ed = Editor::new("|a b\nb\n");
+                ed.press(&format!("{operator}{motion}"));
+                ed.assert_status(&format!("{operator} is not supported yet"));
+                assert_eq!(ed.state(), "|a b\nb\n", "after {operator}{motion}");
+                assert_eq!(ed.mode(), Mode::Normal, "after {operator}{motion}");
+            }
+        }
+    }
+
+    ["normal:!", "operator:!", "operator:j", "command:{text}", "command:<CR>"]
+    fn a_shell_filter_asks_for_its_command_and_refuses_it() {
+        for keys in ["!!", "!j", "!ip", "!G", "!/b<CR>"] {
+            let mut ed = Editor::new("|a b\nb\n");
             ed.press(keys);
-            ed.assert_status("= is not supported yet");
-            assert_eq!(ed.state(), "|a\nb\n", "after {keys}");
-            assert_eq!(ed.mode(), Mode::Normal, "after {keys}");
+            assert_eq!(ed.mode(), Mode::Command, "after {keys}");
+            assert!(ed.command_line().starts_with(":!█"), "{}", ed.command_line());
+            ed.press("dd<CR>");
+            ed.assert_status("Unknown command: :!dd");
+            assert_eq!(ed.state(), "|a b\nb\n", "after {keys}dd<CR>");
+            assert_eq!(ed.mode(), Mode::Normal, "after {keys}dd<CR>");
         }
     }
 }

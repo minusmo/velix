@@ -79,8 +79,9 @@ pub enum Operator {
     Lowercase,
     Uppercase,
     ToggleCase,
-    /// `=`. Not supported yet: it takes its motion, so that those keys do not run as commands.
-    Reindent,
+    /// An operator of Vim that Velix does not have yet, by its keys. It takes its motion, so
+    /// that the keys of the motion do not run as commands.
+    Unsupported(&'static str),
 }
 
 impl Operator {
@@ -94,7 +95,22 @@ impl Operator {
             Operator::Lowercase => "gu",
             Operator::Uppercase => "gU",
             Operator::ToggleCase => "g~",
-            Operator::Reindent => "=",
+            Operator::Unsupported(keys) => keys,
+        }
+    }
+
+    /// The key that applies the operator to whole lines when it is typed after it.
+    fn doubled_key(self) -> Option<char> {
+        match self {
+            Operator::Delete => Some('d'),
+            Operator::Change => Some('c'),
+            Operator::Yank => Some('y'),
+            Operator::Indent => Some('>'),
+            Operator::Dedent => Some('<'),
+            Operator::Lowercase | Operator::Uppercase | Operator::ToggleCase => None,
+            // `zff` goes on to a character, like `dff`.
+            Operator::Unsupported("zf") => None,
+            Operator::Unsupported(keys) => keys.chars().last(),
         }
     }
 }
@@ -1188,15 +1204,7 @@ impl VimEngine {
         let KeyCode::Char(c) = key.code else {
             return !matches!(key.code, KeyCode::PageUp | KeyCode::PageDown);
         };
-        let doubled = match self.pending.operator {
-            Some(Operator::Delete) => c == 'd',
-            Some(Operator::Change) => c == 'c',
-            Some(Operator::Yank) => c == 'y',
-            Some(Operator::Indent) => c == '>',
-            Some(Operator::Dedent) => c == '<',
-            Some(Operator::Reindent) => c == '=',
-            _ => false,
-        };
+        let doubled = self.pending.operator.and_then(Operator::doubled_key) == Some(c);
         let plain = !key.ctrl && !key.alt;
         plain && (doubled || c.is_ascii_digit() || "iahjklwWbBeEgG^$%{}fFtT;,[]'`/?nN".contains(c))
     }
@@ -1565,25 +1573,18 @@ impl VimEngine {
 
         // Operator-pending doubled keys (`dd`, `cc`, `yy`, `>>`, `<<`) & `i`/`a` text objects
         if let Some(op) = self.pending.operator {
-            match (op, c) {
-                (Operator::Delete, 'd')
-                | (Operator::Change, 'c')
-                | (Operator::Yank, 'y')
-                | (Operator::Indent, '>')
-                | (Operator::Dedent, '<')
-                | (Operator::Reindent, '=') => {
-                    self.apply_linewise_operator(doc, op, effects);
-                    return;
-                }
-                (_, 'i') => {
-                    self.pending.prefix = Some(PrefixKey::TextObject(TextObjectType::Inside));
-                    return;
-                }
-                (_, 'a') => {
-                    self.pending.prefix = Some(PrefixKey::TextObject(TextObjectType::Around));
-                    return;
-                }
-                _ => {}
+            if op.doubled_key() == Some(c) {
+                self.apply_linewise_operator(doc, op, effects);
+                return;
+            }
+            let object = match c {
+                'i' => Some(TextObjectType::Inside),
+                'a' => Some(TextObjectType::Around),
+                _ => None,
+            };
+            if let Some(object) = object {
+                self.pending.prefix = Some(PrefixKey::TextObject(object));
+                return;
             }
         }
 
@@ -1712,7 +1713,8 @@ impl VimEngine {
             'y' => self.pending.operator = Some(Operator::Yank),
             '>' => self.pending.operator = Some(Operator::Indent),
             '<' => self.pending.operator = Some(Operator::Dedent),
-            '=' if !self.mode.is_visual() => self.pending.operator = Some(Operator::Reindent),
+            '=' if !self.mode.is_visual() => self.pending.operator = Some(Operator::Unsupported("=")),
+            '!' if !self.mode.is_visual() => self.pending.operator = Some(Operator::Unsupported("!")),
 
             // Helix cursor rotation
             ')' if self.pending.operator.is_none() => {
@@ -2013,6 +2015,15 @@ impl VimEngine {
                     }
                 }
                 'J' => self.join(doc, true),
+                'q' | 'w' | 'c' | '?' if !self.mode.is_visual() => {
+                    let keys = match c {
+                        'q' => "gq",
+                        'w' => "gw",
+                        'c' => "gc",
+                        _ => "g?",
+                    };
+                    self.pending.operator = Some(Operator::Unsupported(keys));
+                }
                 _ => self.pending.clear(),
             },
             PrefixKey::LeftBracket => match c {
@@ -2067,6 +2078,9 @@ impl VimEngine {
                     'z' => effects.push(EditorEffect::CenterView),
                     't' => effects.push(EditorEffect::TopView),
                     'b' => effects.push(EditorEffect::BottomView),
+                    'f' if !self.mode.is_visual() => {
+                        self.pending.operator = Some(Operator::Unsupported("zf"));
+                    }
                     _ => {}
                 }
             }
@@ -2579,7 +2593,7 @@ impl VimEngine {
         self.execute_repeatable_operator(doc, op, &ranges, cursors, true, reg, effects);
     }
 
-    /// Run a Normal-mode operator and record it for `.`. Yanks and `=` are not repeatable, and
+    /// Run a Normal-mode operator and record it for `.`. Yanks are not repeatable, and
     /// `c` keeps recording until Insert mode ends.
     #[allow(clippy::too_many_arguments)]
     fn execute_repeatable_operator(
@@ -2592,7 +2606,7 @@ impl VimEngine {
         reg: Option<char>,
         effects: &mut Vec<EditorEffect>,
     ) {
-        let repeatable = !matches!(op, Operator::Yank | Operator::Reindent);
+        let repeatable = !matches!(op, Operator::Yank | Operator::Unsupported(_));
         if repeatable {
             self.begin_repeat_recording();
         }
@@ -2785,7 +2799,12 @@ impl VimEngine {
                 doc.commit(tx.with_selection(cursors));
                 doc.selection = doc.selection.clone().clamp(doc.text.len_chars());
             }
-            Operator::Reindent => self.fail(effects, "= is not supported yet".into()),
+            Operator::Unsupported("!") => {
+                // Vim asks for a shell command now. Its letters must not run as commands either.
+                self.open_prompt(Mode::Command);
+                self.prompt_buffer.push('!');
+            }
+            Operator::Unsupported(keys) => self.fail(effects, format!("{keys} is not supported yet")),
         }
     }
 
