@@ -4,8 +4,13 @@
 
 ## [Unreleased]
 
+## [0.1.0-beta.1] - 2026-12-28
+
+첫 베타 버전입니다.
+
 ### 추가
 
+- 영어 README(`README.en.md`)를 추가했습니다.
 - 모든 유저 액션을 검증하는 통합 테스트(`velix-term/tests/actions`)를 추가했습니다. 테스트가 없는 액션이나 목록(`catalog.rs`)에 없는 액션이 있으면 테스트가 실패합니다.
 
 ### 변경
@@ -19,6 +24,7 @@
 
 ### 수정
 
+- 릴리즈 워크플로가 지원이 끝난 `macos-14` 러너를 써서 `0.1.0-alpha.14`에 프리빌드 바이너리가 첨부되지 않던 문제 (`macos-26`으로 변경)
 - `cw`가 단어의 마지막 글자(한 글자 단어 포함)에서 다음 단어까지 지우던 문제
 - `s`가 줄의 마지막 글자에서 엉뚱한 위치에 입력하던 문제
 - 빈 줄에서 `ciw`/`diw`가 이웃 줄을 합치고 `C`/`cl`이 동작하지 않던 문제
@@ -227,8 +233,11 @@
 - UTF-8이 아닌 파일은 열 수 없습니다.
 - LSP 이름 변경과 코드 액션은 아직 지원하지 않습니다.
 - TypeScript 파일은 JavaScript 문법으로 강조합니다.
-- 사전 빌드 바이너리는 macOS(Apple Silicon)만 제공합니다. Linux와 Windows에서는 테스트하지 않았습니다.
+- 사전 빌드 바이너리는 macOS와 Linux(각각 `x86_64`, `aarch64`)만 제공합니다. Linux와 Windows에서는 테스트하지 않았습니다.
 
+[0.1.0-beta.1]: https://github.com/minusmo/velix/compare/v0.1.0-alpha.14...v0.1.0-beta.1
+[0.1.0-alpha.14]: https://github.com/minusmo/velix/compare/v0.1.0-alpha.13...v0.1.0-alpha.14
+[0.1.0-alpha.13]: https://github.com/minusmo/velix/compare/v0.1.0-alpha.12...v0.1.0-alpha.13
 [0.1.0-alpha.12]: https://github.com/minusmo/velix/compare/v0.1.0-alpha.11...v0.1.0-alpha.12
 [0.1.0-alpha.11]: https://github.com/minusmo/velix/compare/v0.1.0-alpha.10...v0.1.0-alpha.11
 [0.1.0-alpha.10]: https://github.com/minusmo/velix/compare/v0.1.0-alpha.9...v0.1.0-alpha.10
