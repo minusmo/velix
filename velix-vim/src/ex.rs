@@ -22,6 +22,7 @@ pub enum ExCommand {
     SetOption { name: String, value: Option<String> },
     Theme(String),
     Explore { path: Option<String> },
+    Update { check_only: bool, force: bool },
     LspInfo,
     Help,
     Unknown(String),
@@ -106,6 +107,15 @@ pub fn parse_ex_command(input: &str) -> ExCommand {
         "Ex" | "Explore" | "E" | "explorer" => ExCommand::Explore {
             path: arg.map(ToString::to_string),
         },
+        "update" | "Update" | "update!" | "Update!" => {
+            let force = cmd.ends_with('!');
+            let check_only = matches!(arg, Some("check" | "--check" | "status"));
+            ExCommand::Update { check_only, force }
+        }
+        "checkupdate" | "CheckUpdate" | "check-update" => ExCommand::Update {
+            check_only: true,
+            force: false,
+        },
         "lsp" | "lsp-info" | "LspInfo" => ExCommand::LspInfo,
         "h" | "help" => ExCommand::Help,
         _ => ExCommand::Unknown(format!("Unknown command: :{trimmed}")),
@@ -189,5 +199,33 @@ mod tests {
         assert_eq!(parse_ex_command("wqall!"), ExCommand::WriteQuitAll { force: true });
         assert_eq!(parse_ex_command("xa"), ExCommand::WriteQuitAll { force: false });
         assert_eq!(parse_ex_command("xall!"), ExCommand::WriteQuitAll { force: true });
+        assert_eq!(
+            parse_ex_command("update"),
+            ExCommand::Update {
+                check_only: false,
+                force: false,
+            }
+        );
+        assert_eq!(
+            parse_ex_command("update!"),
+            ExCommand::Update {
+                check_only: false,
+                force: true,
+            }
+        );
+        assert_eq!(
+            parse_ex_command("update check"),
+            ExCommand::Update {
+                check_only: true,
+                force: false,
+            }
+        );
+        assert_eq!(
+            parse_ex_command("checkupdate"),
+            ExCommand::Update {
+                check_only: true,
+                force: false,
+            }
+        );
     }
 }

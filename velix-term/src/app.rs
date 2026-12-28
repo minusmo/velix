@@ -12,10 +12,13 @@ use velix_core::{
 use velix_lsp::{CompletionCandidate, LspEvent, LspManager};
 use velix_vim::{EditorEffect, KeyCode, KeyEvent, Mode, RegisterContent, VimEngine, WindowDir};
 
-use crate::config::{Config, ExplorerConfig, ExplorerPosition, LspServerConfig};
+use crate::config::{Config, ExplorerConfig, ExplorerPosition, LspServerConfig, UpdateConfig};
 use crate::explorer::{ExplorerPrompt, ExplorerState};
 use crate::picker::{PickerItem, PickerState, PickerTarget};
 use crate::theme::Theme;
+use crate::updater::{
+    self, CheckOutcome, ReleaseInfo, UpdateEvent,
+};
 
 /// How long a macro may run before the screen is redrawn and typed keys are looked at.
 const MACRO_SLICE: Duration = Duration::from_millis(30);
@@ -79,6 +82,9 @@ pub struct App {
     pub lsp: LspManager,
     pub theme: Theme,
     pub options: EditorOptions,
+    pub update_config: UpdateConfig,
+    pub available_update: Option<ReleaseInfo>,
+    pub update_in_progress: bool,
     pub explorer: Option<ExplorerState>,
     pub explorer_open: bool,
     pub explorer_focused: bool,
@@ -92,6 +98,8 @@ pub struct App {
     config_path: Option<PathBuf>,
     /// Preserved `[lsp.<lang>]` entries from `config.toml` so `:set` / `:theme` saves keep them.
     lsp_configs: BTreeMap<String, LspServerConfig>,
+    /// Channel for background update check/install tasks (attached in `main.rs`).
+    update_tx: Option<mpsc::UnboundedSender<UpdateEvent>>,
     /// Buffers whose current disk content could not be loaded, so it is not retried.
     unreadable: HashSet<DocumentId>,
     macro_frames: Vec<MacroFrame>,
@@ -146,6 +154,9 @@ impl App {
             lsp: LspManager::new(effective_root, lsp_tx),
             theme: Theme::monochrome(),
             options: EditorOptions::default(),
+            update_config: UpdateConfig::default(),
+            available_update: None,
+            update_in_progress: false,
             explorer: None,
             explorer_open: false,
             explorer_focused: false,
@@ -157,6 +168,7 @@ impl App {
             should_quit: false,
             config_path: None,
             lsp_configs: BTreeMap::new(),
+            update_tx: None,
             unreadable: HashSet::new(),
             macro_frames: Vec::new(),
             macro_active: false,
@@ -213,6 +225,7 @@ impl App {
                 self.options.inline_diagnostics = cfg.diagnostics;
                 self.options.scrolloff = cfg.scrolloff;
                 self.options.explorer_position = cfg.explorer.position;
+                self.update_config = cfg.update.clone();
                 self.vim.tabstop = cfg.tabstop.clamp(1, 16);
                 let (overrides, unknown) = cfg.lsp_overrides();
                 self.lsp_configs = cfg.lsp;
@@ -250,6 +263,7 @@ impl App {
             explorer: ExplorerConfig {
                 position: self.options.explorer_position,
             },
+            update: self.update_config.clone(),
             lsp: self.lsp_configs.clone(),
         }
     }
@@ -260,6 +274,157 @@ impl App {
         };
         if let Err(e) = self.current_config().save(&path) {
             self.status_message = format!("Failed to save config ({}): {e}", path.display());
+        }
+    }
+
+    /// Attach the async channel used for background update checks and installations.
+    pub fn set_update_sender(&mut self, tx: mpsc::UnboundedSender<UpdateEvent>) {
+        self.update_tx = Some(tx);
+    }
+
+    /// Spawn a non-blocking startup update check if enabled in `config.toml`
+    /// and not suppressed via `VELIX_NO_UPDATE_CHECK=1`.
+    pub fn spawn_startup_update_check(&self) {
+        if !self.update_config.check || updater::env_disables_update_check() {
+            return;
+        }
+        let Some(tx) = self.update_tx.clone() else {
+            return;
+        };
+        let cfg = self.update_config.clone();
+        tokio::spawn(async move {
+            let result = updater::check_for_update(&cfg, false)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(UpdateEvent::CheckFinished {
+                manual: false,
+                install_if_available: cfg.auto_install,
+                force: false,
+                result,
+            });
+        });
+    }
+
+    fn trigger_update(&mut self, check_only: bool, force: bool) {
+        if self.update_in_progress {
+            self.status_message = "Update is already in progress...".into();
+            return;
+        }
+        let Some(tx) = self.update_tx.clone() else {
+            self.status_message = "Updater is unavailable in this session".into();
+            return;
+        };
+        self.update_in_progress = true;
+        self.status_message = if check_only {
+            "Checking for Velix updates...".into()
+        } else {
+            "Checking for Velix updates to install...".into()
+        };
+        let cfg = self.update_config.clone();
+        tokio::spawn(async move {
+            let result = updater::check_for_update(&cfg, true)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(UpdateEvent::CheckFinished {
+                manual: true,
+                install_if_available: !check_only,
+                force,
+                result,
+            });
+        });
+    }
+
+    fn spawn_install(&mut self, release: ReleaseInfo, automatic: bool) {
+        let Some(tx) = self.update_tx.clone() else {
+            self.update_in_progress = false;
+            return;
+        };
+        self.update_in_progress = true;
+        let tag = release.tag_name.clone();
+        self.status_message = if automatic {
+            format!("Updating Velix to {tag} in background...")
+        } else {
+            format!("Installing Velix {tag}...")
+        };
+        tokio::spawn(async move {
+            let result = updater::install_release(&release)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(UpdateEvent::InstallFinished {
+                target_tag: tag,
+                automatic,
+                result,
+            });
+        });
+    }
+
+    /// Process results from background update check/install tasks.
+    pub fn handle_update_event(&mut self, event: UpdateEvent) {
+        match event {
+            UpdateEvent::CheckFinished {
+                manual,
+                install_if_available,
+                force,
+                result,
+            } => {
+                if manual {
+                    self.update_in_progress = false;
+                }
+                match result {
+                    Ok(CheckOutcome::UpdateAvailable { current, latest }) => {
+                        self.available_update = Some(latest.clone());
+                        if install_if_available {
+                            if !self.update_in_progress {
+                                self.spawn_install(latest, !manual);
+                            }
+                        } else {
+                            self.status_message = format!(
+                                "Update available: {} (current: v{current}) — run :update or velix --update",
+                                latest.tag_name
+                            );
+                        }
+                    }
+                    Ok(CheckOutcome::UpToDate { current, latest }) => {
+                        self.available_update = None;
+                        if manual && install_if_available && force {
+                            if let Some(rel) = latest {
+                                self.spawn_install(rel, false);
+                            } else {
+                                self.status_message =
+                                    "No release found on GitHub to reinstall".into();
+                            }
+                        } else if manual {
+                            self.status_message = format!("Velix is up to date (v{current})");
+                        }
+                    }
+                    Err(err) => {
+                        if manual {
+                            self.status_message = format!("Update check failed: {err}");
+                        }
+                    }
+                }
+            }
+            UpdateEvent::InstallFinished {
+                target_tag,
+                automatic,
+                result,
+            } => {
+                self.update_in_progress = false;
+                match result {
+                    Ok(report) => {
+                        self.available_update = None;
+                        self.status_message = format!(
+                            "Updated Velix to {} ({}) — restart velix to apply",
+                            report.tag,
+                            report.method.short_label()
+                        );
+                    }
+                    Err(err) => {
+                        let prefix = if automatic { "Auto-update" } else { "Update" };
+                        self.status_message = format!("{prefix} to {target_tag} failed: {err}");
+                    }
+                }
+            }
         }
     }
 
@@ -1788,6 +1953,66 @@ impl App {
                             }
                         }
                     },
+                    "update_check" => match value.as_deref() {
+                        None | Some("true" | "1" | "on") => {
+                            self.update_config.check = true;
+                            changed = true;
+                            self.status_message = "update_check=true".into();
+                        }
+                        Some("false" | "0" | "off") => {
+                            self.update_config.check = false;
+                            changed = true;
+                            self.status_message = "update_check=false".into();
+                        }
+                        Some(v) => {
+                            self.status_message = format!("Unknown update_check '{v}' (use true or false)");
+                        }
+                    },
+                    "noupdate_check" => {
+                        self.update_config.check = false;
+                        changed = true;
+                        self.status_message = "update_check=false".into();
+                    }
+                    "auto_update" | "auto_install" => match value.as_deref() {
+                        None | Some("true" | "1" | "on") => {
+                            self.update_config.auto_install = true;
+                            changed = true;
+                            self.status_message = "auto_install=true".into();
+                        }
+                        Some("false" | "0" | "off") => {
+                            self.update_config.auto_install = false;
+                            changed = true;
+                            self.status_message = "auto_install=false".into();
+                        }
+                        Some(v) => {
+                            self.status_message = format!("Unknown auto_install '{v}' (use true or false)");
+                        }
+                    },
+                    "noauto_update" | "noauto_install" => {
+                        self.update_config.auto_install = false;
+                        changed = true;
+                        self.status_message = "auto_install=false".into();
+                    }
+                    "update_prerelease" => match value.as_deref() {
+                        None | Some("true" | "1" | "on") => {
+                            self.update_config.include_prerelease = true;
+                            changed = true;
+                            self.status_message = "update_prerelease=true".into();
+                        }
+                        Some("false" | "0" | "off") => {
+                            self.update_config.include_prerelease = false;
+                            changed = true;
+                            self.status_message = "update_prerelease=false".into();
+                        }
+                        Some(v) => {
+                            self.status_message = format!("Unknown update_prerelease '{v}' (use true or false)");
+                        }
+                    },
+                    "noupdate_prerelease" => {
+                        self.update_config.include_prerelease = false;
+                        changed = true;
+                        self.status_message = "update_prerelease=false".into();
+                    }
                     _ => {
                         self.status_message = format!(
                             "Option '{name}'{} not recognized",
@@ -1808,6 +2033,9 @@ impl App {
                     self.status_message =
                         format!("Unknown theme '{name}'. Try: monochrome, catppuccin, tokyonight, gruvbox, helix");
                 }
+            }
+            EditorEffect::Update { check_only, force } => {
+                self.trigger_update(check_only, force);
             }
         }
     }
@@ -3120,5 +3348,72 @@ mod tests {
 
         f.keys(":qa!\n");
         assert!(f.app.should_quit);
+    }
+
+    #[test]
+    fn update_events_and_config_options_work_without_network() {
+        use crate::updater::{InstallMethod, InstallReport, SemVer};
+
+        let mut f = Fixture::new("update-events", &[("a.txt", "hello\n")]);
+        let cfg_path = f.dir.join("config.toml");
+        f.app.load_config(cfg_path.clone());
+
+        // Toggle update options via `:set` and verify persistence in config.toml
+        f.keys(":set auto_install=true\n");
+        assert!(f.app.update_config.auto_install);
+        f.keys(":set noupdate_check\n");
+        assert!(!f.app.update_config.check);
+        let reloaded = Config::load(&cfg_path).unwrap();
+        assert!(reloaded.update.auto_install);
+        assert!(!reloaded.update.check);
+
+        // Background check error/up-to-date must stay silent
+        f.app.status_message = "Ready".into();
+        f.app.handle_update_event(UpdateEvent::CheckFinished {
+            manual: false,
+            install_if_available: false,
+            force: false,
+            result: Err("offline".into()),
+        });
+        assert_eq!(f.app.status_message, "Ready");
+
+        // Startup check finding a newer release notifies user when auto_install is false
+        let release = ReleaseInfo {
+            tag_name: "v0.1.0-alpha.99".into(),
+            version: SemVer::parse("v0.1.0-alpha.99").unwrap(),
+            prerelease: true,
+            html_url: "https://github.com/minusmo/velix/releases/tag/v0.1.0-alpha.99".into(),
+            assets: Vec::new(),
+        };
+        f.app.handle_update_event(UpdateEvent::CheckFinished {
+            manual: false,
+            install_if_available: false,
+            force: false,
+            result: Ok(CheckOutcome::UpdateAvailable {
+                current: SemVer::parse("0.1.0-alpha.13").unwrap(),
+                latest: release.clone(),
+            }),
+        });
+        assert_eq!(f.app.available_update.as_ref().map(|r| r.tag_name.as_str()), Some("v0.1.0-alpha.99"));
+        assert!(f.app.status_message.contains("Update available: v0.1.0-alpha.99"));
+        assert!(f.app.status_message.contains(":update"));
+
+        // Install completion clears pending state and asks to restart
+        f.app.update_in_progress = true;
+        f.app.handle_update_event(UpdateEvent::InstallFinished {
+            target_tag: "v0.1.0-alpha.99".into(),
+            automatic: false,
+            result: Ok(InstallReport {
+                tag: "v0.1.0-alpha.99".into(),
+                method: InstallMethod::PrebuiltBinary {
+                    target: "aarch64-apple-darwin".into(),
+                    binary_path: PathBuf::from("/usr/local/bin/velix"),
+                },
+            }),
+        });
+        assert!(!f.app.update_in_progress);
+        assert!(f.app.available_update.is_none());
+        assert!(f.app.status_message.contains("Updated Velix to v0.1.0-alpha.99 (prebuilt binary)"));
+        assert!(f.app.status_message.contains("restart"));
     }
 }

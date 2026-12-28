@@ -1165,6 +1165,7 @@ fn render_help_modal(frame: &mut Frame, app: &App, area: Rect) {
         Line::from("  <C-w>v / s / h,j,k,l   Vertical/Horizontal splits & navigation (incl. explorer)"),
         Line::from("  :w! / :e!              File changed on disk: overwrite it / load it"),
         Line::from("  :w :wa :q :qa :wq :wqa :e :%s/a/b/g  (:wall, :qall, :wqall, :xa, ! to force)"),
+        Line::from("  :update / :checkupdate Check or install latest Velix release (:update! to reinstall)"),
         Line::from("  :theme monochrome|catppuccin|tokyonight|gruvbox|helix"),
         Line::from(""),
         Line::from(Span::styled("File Explorer Keys (when sidebar is focused):", Style::default().fg(app.theme.syn_type).add_modifier(Modifier::BOLD))),

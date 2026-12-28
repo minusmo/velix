@@ -65,6 +65,7 @@ pub enum EditorEffect {
     BottomView,
     SetOption { name: String, value: Option<String> },
     SetTheme(String),
+    Update { check_only: bool, force: bool },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -975,6 +976,9 @@ impl VimEngine {
             }
             ExCommand::Theme(name) => effects.push(EditorEffect::SetTheme(name)),
             ExCommand::Explore { path } => effects.push(EditorEffect::OpenFileExplorer { path }),
+            ExCommand::Update { check_only, force } => {
+                effects.push(EditorEffect::Update { check_only, force });
+            }
             ExCommand::LspInfo => effects.push(EditorEffect::LspInfo),
             ExCommand::Help => effects.push(EditorEffect::OpenHelp),
             ExCommand::Unknown(msg) => {

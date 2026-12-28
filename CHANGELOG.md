@@ -2,6 +2,18 @@
 
 이 프로젝트의 주요 변경 사항을 기록합니다. 버전은 [Semantic Versioning](https://semver.org/lang/ko/)을 따릅니다.
 
+## [0.1.0-alpha.14] - 2026-12-28
+
+### 추가
+
+- **자동 업데이트 확인 및 설치 (`:update` / `velix --update`)**
+  - 시작 시 백그라운드에서 GitHub Releases를 비차단으로 확인(기본 6시간 간격 캐시, 오프라인 시 조용히 무시, `VELIX_NO_UPDATE_CHECK=1`로 비활성화 가능)하고 새 버전이 있으면 상태줄에 알림을 표시합니다.
+  - `~/.config/velix/config.toml`의 `[update]` 섹션(`check`, `auto_install`, `include_prerelease`, `check_interval_hours`)과 `:set update_check` / `:set auto_install=true` / `:set update_prerelease`로 동작을 제어할 수 있습니다.
+  - 에디터 내부 `:update` / `:update!` / `:checkupdate` 및 CLI `velix --update [--force]` / `velix --check-update` 명령을 지원합니다.
+  - 현재 플랫폼의 GitHub Release 프리빌드 바이너리를 `SHA256SUMS.txt` 검증 후 원자적으로 교체하며, 프리빌드 에셋이 없거나 실행 검증에 실패하면 자동으로 `cargo install --locked --git ... --tag <버전> --force velix-term`으로 폴백합니다.
+- **GitHub Actions 프리빌드 릴리즈 워크플로 (`.github/workflows/release.yml`)**
+  - 릴리즈 게시 시 `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` 바이너리 아카이브와 `SHA256SUMS.txt`를 자동 빌드해 릴리즈에 첨부합니다.
+
 ## [0.1.0-alpha.13] - 2026-12-28
 
 ### 수정

@@ -38,6 +38,17 @@ scrolloff = 5
 # Sidebar position: \"left\" or \"right\"
 position = \"left\"
 
+# Automatic update check & installation settings
+[update]
+# Automatically check GitHub Releases in the background on startup
+check = true
+# Automatically install new updates in the background (applied on next launch)
+auto_install = false
+# Include alpha/beta pre-release versions
+include_prerelease = true
+# Minimum hours between automatic startup checks (0 = every launch)
+check_interval_hours = 6
+
 # Per-language LSP server overrides (optional; auto-detected from PATH if omitted).
 # Supported keys: rust, python, javascript (typescript), go, c (cpp), java, zig, json, toml
 # When `args` is omitted, built-in presets add default flags automatically
@@ -78,6 +89,10 @@ fn default_scrolloff() -> usize {
     5
 }
 
+fn default_check_interval_hours() -> u64 {
+    6
+}
+
 /// Which side of the editor the File Explorer sidebar is docked on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -110,6 +125,31 @@ impl ExplorerPosition {
 pub struct ExplorerConfig {
     #[serde(default)]
     pub position: ExplorerPosition,
+}
+
+/// Automatic update check and installation settings under `[update]` in `config.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdateConfig {
+    #[serde(default = "default_true")]
+    pub check: bool,
+    #[serde(default)]
+    pub auto_install: bool,
+    #[serde(default = "default_true")]
+    pub include_prerelease: bool,
+    #[serde(default = "default_check_interval_hours")]
+    pub check_interval_hours: u64,
+}
+
+impl Default for UpdateConfig {
+    fn default() -> Self {
+        Self {
+            check: true,
+            auto_install: false,
+            include_prerelease: true,
+            check_interval_hours: default_check_interval_hours(),
+        }
+    }
 }
 
 /// Per-language LSP override under `[lsp.<lang>]` in `config.toml`.
@@ -155,6 +195,8 @@ pub struct Config {
     pub scrolloff: usize,
     #[serde(default)]
     pub explorer: ExplorerConfig,
+    #[serde(default)]
+    pub update: UpdateConfig,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub lsp: BTreeMap<String, LspServerConfig>,
 }
@@ -170,6 +212,7 @@ impl Default for Config {
             tabstop: default_tabstop(),
             scrolloff: default_scrolloff(),
             explorer: ExplorerConfig::default(),
+            update: UpdateConfig::default(),
             lsp: BTreeMap::new(),
         }
     }
@@ -265,6 +308,20 @@ pub fn default_config_path() -> Option<PathBuf> {
         return None;
     }
     Some(PathBuf::from(home).join(".config").join("velix").join("config.toml"))
+}
+
+/// Resolve the default cache directory (`$XDG_CACHE_HOME/velix` or `~/.cache/velix`).
+pub fn default_cache_dir() -> Option<PathBuf> {
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
+        if !xdg.is_empty() {
+            return Some(PathBuf::from(xdg).join("velix"));
+        }
+    }
+    let home = std::env::var_os("HOME")?;
+    if home.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(home).join(".cache").join("velix"))
 }
 
 #[cfg(test)]
@@ -397,5 +454,25 @@ enabled = false
         assert_eq!(ExplorerPosition::from_str_opt("left"), Some(ExplorerPosition::Left));
         assert_eq!(ExplorerPosition::from_str_opt("RIGHT"), Some(ExplorerPosition::Right));
         assert_eq!(ExplorerPosition::from_str_opt("top"), None);
+    }
+
+    #[test]
+    fn update_config_parses_and_roundtrips() {
+        let raw = r#"
+[update]
+check = false
+auto_install = true
+include_prerelease = false
+check_interval_hours = 24
+"#;
+        let cfg: Config = toml::from_str(raw).unwrap();
+        assert!(!cfg.update.check);
+        assert!(cfg.update.auto_install);
+        assert!(!cfg.update.include_prerelease);
+        assert_eq!(cfg.update.check_interval_hours, 24);
+
+        let serialized = toml::to_string_pretty(&cfg).unwrap();
+        let reparsed: Config = toml::from_str(&serialized).unwrap();
+        assert_eq!(reparsed.update, cfg.update);
     }
 }

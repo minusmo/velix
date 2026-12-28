@@ -23,17 +23,35 @@
   - `nucleo-matcher`(Helix의 퍼지 매처) + `ignore` 기반 파일 피커 / 버퍼 피커 / 실시간 전역 Grep / AST 심볼 피커 / 진단 피커 + 실시간 미리보기
   - 수직/수평 화면 분할(`<C-w>v`, `<C-w>s`, `<C-w>h/j/k/l`, `<C-w>q`), Which-Key 팝업, 인라인 진단 가상 텍스트, 5종 True-Color 테마(기본: `monochrome`, 외 `catppuccin`, `tokyonight`, `gruvbox`, `helix`)
 
-> **알파 버전 (0.1.0-alpha.12)** — 아직 안정 버전이 아닙니다. 버전 관리 중인 파일에서 사용하기를 권장하며, 미지원 기능은 [CHANGELOG의 알려진 제한](CHANGELOG.md#알려진-제한)을 확인하세요.
+> **알파 버전 (0.1.0-alpha.14)** — 아직 안정 버전이 아닙니다. 버전 관리 중인 파일에서 사용하기를 권장하며, 미지원 기능은 [CHANGELOG의 알려진 제한](CHANGELOG.md#알려진-제한)을 확인하세요.
 
 ## 설치
 
 **소스에서 설치** (macOS / Linux — Rust와 C 컴파일러 필요)
 
 ```bash
-cargo install --locked --git https://github.com/minusmo/velix --tag v0.1.0-alpha.12 velix-term
+cargo install --locked --git https://github.com/minusmo/velix --tag v0.1.0-alpha.14 velix-term
 ```
 
 `velix`를 처음 실행하면 `~/.config/velix/config.toml` (또는 `$XDG_CONFIG_HOME/velix/config.toml`)이 없을 때 기본 설정 파일이 자동으로 생성됩니다. 에디터를 열지 않고 미리 생성하려면 `velix --init-config`를 실행하면 됩니다.
+
+### 자동 업데이트 확인 및 설치
+
+`velix`는 시작 시 백그라운드에서 GitHub Releases를 비차단으로 확인합니다(기본 6시간 간격 캐시, 오프라인 시 조용히 무시, `VELIX_NO_UPDATE_CHECK=1`로 임시 비활성화 가능). 새 버전이 있으면 상태줄에 알림을 표시합니다.
+
+- **수동 확인 / 설치**:
+  - 에디터 내부: `:checkupdate` (또는 `:update check`), `:update` (강제 재설치 `:update!`)
+  - CLI: `velix --check-update`, `velix --update` (강제 재설치 `velix --update --force`)
+- **설치 방식**: 현재 플랫폼(`aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`)에 맞는 GitHub Release 프리빌드 바이너리를 `SHA256SUMS.txt` 검증 후 원자적으로 교체하며, 프리빌드 바이너리가 없거나 실행 검증에 실패하면 자동으로 `cargo install --locked --git ... --tag <버전> --force velix-term`으로 폴백합니다.
+- **설정 (`~/.config/velix/config.toml` 또는 `:set`)**:
+
+```toml
+[update]
+check = true              # 시작 시 백그라운드 확인 (:set update_check / noupdate_check)
+auto_install = false      # true로 설정하면 새 버전 발견 시 백그라운드 자동 설치 (:set auto_install=true)
+include_prerelease = true # 알파/베타 프리릴리즈 포함 여부 (:set update_prerelease / noupdate_prerelease)
+check_interval_hours = 6  # 자동 확인 최소 간격(시간, 0이면 매 실행 확인)
+```
 
 ### LSP 서버 선택 (`~/.config/velix/config.toml`)
 
@@ -73,7 +91,7 @@ cargo run --release -- [파일경로...]
 | `/` / `?` / `n` / `N` / `*` / `#` | 정규식 검색 및 단어 검색 |
 | `y` / `p` (`"+y` / `"+p`) | 시스템 클립보드와 기본 동기화 (`clipboard=unnamedplus`, `:set clipboard=`로 해제, `~/.config/velix/config.toml`에 자동 저장) |
 | `qa` … `q` / `@a` / `@@` / `3@a` | 매크로 녹화 / 재생 / 마지막 매크로 재생 / 횟수 지정 (`qA`는 이어 쓰기, `<C-c>`로 중단) |
-| `:w`, `:wa`, `:q`, `:qa`, `:wq`, `:wqa`/`wqall`/`xa`, `:%s/a/b/g`, `:theme`, `:set` | Ex 명령 (`:set`과 `:theme` 변경은 `~/.config/velix/config.toml`에 저장, 강제 실행은 `!`) |
+| `:w`, `:wa`, `:q`, `:qa`, `:wq`, `:wqa`/`wqall`/`xa`, `:update`, `:checkupdate`, `:%s/a/b/g`, `:theme`, `:set` | Ex 명령 (`:set`과 `:theme` 변경은 `~/.config/velix/config.toml`에 저장, 강제 실행은 `!`) |
 | `:w!` / `:e!` | 디스크에서 바뀐 파일 덮어쓰기 / 다시 읽기 (수정하지 않은 버퍼는 자동으로 다시 읽음) |
 
 ### Helix 엔진 다중 커서 & Tree-sitter 기능
