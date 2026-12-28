@@ -2,6 +2,15 @@
 
 이 프로젝트의 주요 변경 사항을 기록합니다. 버전은 [Semantic Versioning](https://semver.org/lang/ko/)을 따릅니다.
 
+## [0.1.0-alpha.13] - 2026-12-28
+
+### 수정
+
+- **`o` / `O` Insert 모드 커서 가시성 개선**
+  - 파일 끝에 개행이 없거나 빈 버퍼에서 `o`로 새 줄을 열 때 마지막 줄이 `~`로 덮이며 커서가 사라지던 렌더링·스크롤·상태줄 계산 버그를 수정했습니다.
+  - Insert/Replace 모드에서 터미널 네이티브 커서(`SteadyBar` / `SteadyUnderScore`)를 실제 커서 좌표(전각 문자 폭 포함)에 표시해 커서 위치와 IME 입력 위치가 명확히 보이도록 개선했습니다.
+  - 새로 열린 빈 줄과 들여쓰기 줄의 현재 커서 행 전체 폭에 `cursor_line_bg` 하이라이트를 채우고, `catppuccin`/`tokyonight`/`gruvbox`/`helix` 테마에도 구분되는 Insert 커서 색상을 추가했습니다.
+
 ## [0.1.0-alpha.12] - 2026-12-25
 
 ### 추가

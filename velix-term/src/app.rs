@@ -2047,11 +2047,16 @@ impl App {
         let Some(doc) = self.doc_by_id(doc_id) else {
             return;
         };
-        let pos = doc.selection.primary().cursor(doc.text.slice(..));
-        let line = if doc.text.len_chars() == 0 {
+        let len = doc.text.len_chars();
+        let pos = if matches!(self.vim.mode, Mode::Insert | Mode::Replace) {
+            doc.selection.primary().head.min(len)
+        } else {
+            doc.selection.primary().cursor(doc.text.slice(..))
+        };
+        let line = if len == 0 {
             0
         } else {
-            doc.text.char_to_line(pos.min(doc.text.len_chars() - 1))
+            doc.text.char_to_line(pos)
         };
         let pane = &mut self.panes[pane_idx];
         let h = pane.last_height.max(1);

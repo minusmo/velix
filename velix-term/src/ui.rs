@@ -79,10 +79,13 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         .constraints(constraints)
         .split(panes_area);
 
+    let mut active_cursor_pos: Option<(u16, u16)> = None;
     for (idx, &rect) in pane_areas.iter().enumerate() {
         app.panes[idx].last_height = rect.height as usize;
         app.ensure_cursor_visible(idx);
-        render_pane(frame, app, idx, rect);
+        if let Some(pos) = render_pane(frame, app, idx, rect) {
+            active_cursor_pos = Some(pos);
+        }
     }
 
     render_statusline(frame, app, status_area);
@@ -105,6 +108,18 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
     if app.help_popup {
         render_help_modal(frame, app, area);
+    }
+
+    // Show the native terminal cursor (SteadyBar in Insert, SteadyUnderScore in Replace)
+    // at the primary cursor so Insert mode after `o`/`O` is always unmistakable and IME tracks it.
+    if app.picker.is_none()
+        && !app.help_popup
+        && !(app.explorer_open && app.explorer_focused)
+        && matches!(app.vim.mode, Mode::Insert | Mode::Replace)
+    {
+        if let Some((cx, cy)) = active_cursor_pos {
+            frame.set_cursor_position((cx, cy));
+        }
     }
 }
 
@@ -246,12 +261,25 @@ fn render_explorer(frame: &mut Frame, app: &App, area: Rect) {
     );
 }
 
-fn render_pane(frame: &mut Frame, app: &App, pane_idx: usize, area: Rect) {
+fn primary_cursor_pos_and_line(doc: &Document, mode: Mode) -> (usize, usize) {
+    let len = doc.text.len_chars();
+    let pos = if matches!(mode, Mode::Insert | Mode::Replace) {
+        doc.selection.primary().head.min(len)
+    } else {
+        doc.selection.primary().cursor(doc.text.slice(..))
+    };
+    let line = if len == 0 {
+        0
+    } else {
+        doc.text.char_to_line(pos)
+    };
+    (pos, line)
+}
+
+fn render_pane(frame: &mut Frame, app: &App, pane_idx: usize, area: Rect) -> Option<(u16, u16)> {
     let pane = &app.panes[pane_idx];
     let is_active = pane_idx == app.active_pane && !(app.explorer_open && app.explorer_focused);
-    let Some(doc) = app.doc_by_id(pane.doc_id) else {
-        return;
-    };
+    let doc = app.doc_by_id(pane.doc_id)?;
 
     // Optional left border between vertical splits
     let inner = if app.panes.len() > 1 {
@@ -278,17 +306,40 @@ fn render_pane(frame: &mut Frame, app: &App, pane_idx: usize, area: Rect) {
     };
 
     if inner.height == 0 || inner.width == 0 {
-        return;
+        return None;
     }
 
     // Empty unnamed scratch buffer welcome hint
     if doc.path.is_none() && doc.text.len_chars() == 0 && app.vim.mode == Mode::Normal {
         render_welcome_screen(frame, app, inner);
-        return;
+        return None;
     }
 
     let slice = doc.text.slice(..);
-    let total_lines = movement::effective_line_count(slice);
+    let len = doc.text.len_chars();
+    let (_, primary_line) = primary_cursor_pos_and_line(doc, app.vim.mode);
+    let max_cursor_line = doc
+        .selection
+        .ranges()
+        .iter()
+        .map(|r| {
+            let cur = if matches!(app.vim.mode, Mode::Insert | Mode::Replace) {
+                r.head.min(len)
+            } else {
+                r.cursor(slice)
+            };
+            if len == 0 {
+                0
+            } else {
+                doc.text.char_to_line(cur)
+            }
+        })
+        .max()
+        .unwrap_or(primary_line);
+
+    let total_lines = movement::effective_line_count(slice)
+        .max(max_cursor_line + 1)
+        .min(doc.text.len_lines().max(1));
     let visible_rows = inner.height as usize;
     let start_line = pane.scroll_row.min(total_lines.saturating_sub(1));
     let end_line = (start_line + visible_rows).min(total_lines);
@@ -314,14 +365,6 @@ fn render_pane(frame: &mut Frame, app: &App, pane_idx: usize, area: Rect) {
             Vec::new()
         };
 
-    let primary_cursor_char = doc.selection.primary().cursor(slice);
-    let primary_line = if doc.text.len_chars() == 0 {
-        0
-    } else {
-        doc.text
-            .char_to_line(primary_cursor_char.min(doc.text.len_chars() - 1))
-    };
-
     let gutter_digits = total_lines.to_string().len().max(3);
     let gutter_width = if app.options.number || app.options.relativenumber {
         gutter_digits + 3 // diagnostic sign + space + number + space
@@ -330,6 +373,7 @@ fn render_pane(frame: &mut Frame, app: &App, pane_idx: usize, area: Rect) {
     };
 
     let mut rendered_lines: Vec<Line<'static>> = Vec::with_capacity(visible_rows);
+    let mut primary_screen_pos: Option<(u16, u16)> = None;
 
     for row_offset in 0..visible_rows {
         let line_idx = start_line + row_offset;
@@ -349,6 +393,7 @@ fn render_pane(frame: &mut Frame, app: &App, pane_idx: usize, area: Rect) {
         };
 
         let mut spans: Vec<Span<'static>> = Vec::new();
+        let mut screen_col = 0usize;
 
         // 1. Gutter: diagnostic icon + line number
         let line_diag = doc
@@ -368,10 +413,12 @@ fn render_pane(frame: &mut Frame, app: &App, pane_idx: usize, area: Rect) {
             Some(DiagnosticSeverity::Info | DiagnosticSeverity::Hint) => ("ℹ", app.theme.diag_info),
             None => (" ", app.theme.gutter_fg),
         };
-        spans.push(Span::styled(
+        let diag_span = Span::styled(
             diag_icon.to_string(),
             Style::default().fg(diag_color).bg(app.theme.bg),
-        ));
+        );
+        screen_col += diag_span.width();
+        spans.push(diag_span);
 
         if app.options.number || app.options.relativenumber {
             let num = if app.options.relativenumber && line_idx != primary_line {
@@ -387,12 +434,16 @@ fn render_pane(frame: &mut Frame, app: &App, pane_idx: usize, area: Rect) {
             } else {
                 Style::default().fg(app.theme.gutter_fg).bg(app.theme.bg)
             };
-            spans.push(Span::styled(
+            let num_span = Span::styled(
                 format!("{:>width$} ", num, width = gutter_digits + 1),
                 num_style,
-            ));
+            );
+            screen_col += num_span.width();
+            spans.push(num_span);
         } else {
-            spans.push(Span::raw(" "));
+            let pad_span = Span::raw(" ");
+            screen_col += pad_span.width();
+            spans.push(pad_span);
         }
 
         // 2. Code characters with Tree-sitter syntax + search highlight + multi-cursor selections
@@ -460,6 +511,10 @@ fn render_pane(frame: &mut Frame, app: &App, pane_idx: usize, area: Rect) {
             }
             if is_active && is_primary_cur {
                 style = app.theme.primary_cursor_style(app.vim.mode);
+                if screen_col < inner.width as usize {
+                    primary_screen_pos =
+                        Some((inner.x + screen_col as u16, inner.y + row_offset as u16));
+                }
             } else if is_active && is_secondary_cur {
                 style = Style::default()
                     .fg(app.theme.secondary_cursor_fg)
@@ -467,20 +522,33 @@ fn render_pane(frame: &mut Frame, app: &App, pane_idx: usize, area: Rect) {
                     .add_modifier(Modifier::BOLD);
             }
 
-            spans.push(Span::styled(ch.to_string(), style));
+            let span = Span::styled(ch.to_string(), style);
+            screen_col += span.width();
+            spans.push(span);
         }
 
         // 3. Inline diagnostic virtual text (Helix style!)
         if app.options.inline_diagnostics {
             if let Some(d) = line_diag {
-                spans.push(Span::styled(
+                let diag_text = Span::styled(
                     format!("   ● {}", d.message),
                     Style::default()
                         .fg(diag_color)
                         .bg(line_bg)
                         .add_modifier(Modifier::ITALIC),
-                ));
+                );
+                screen_col += diag_text.width();
+                spans.push(diag_text);
             }
+        }
+
+        // Fill the remaining width of the active cursor line so empty/new lines
+        // opened via `o`/`O` are clearly highlighted across the entire pane.
+        if is_cursor_line && screen_col < inner.width as usize {
+            spans.push(Span::styled(
+                " ".repeat(inner.width as usize - screen_col),
+                Style::default().bg(line_bg),
+            ));
         }
 
         rendered_lines.push(Line::from(spans));
@@ -490,6 +558,7 @@ fn render_pane(frame: &mut Frame, app: &App, pane_idx: usize, area: Rect) {
         Paragraph::new(rendered_lines).style(Style::default().bg(app.theme.bg)),
         inner,
     );
+    primary_screen_pos
 }
 
 fn classify_char_selection(
@@ -505,7 +574,7 @@ fn classify_char_selection(
 
     for (idx, r) in doc.selection.ranges().iter().enumerate() {
         let cur = if mode == Mode::Insert || mode == Mode::Replace {
-            r.head
+            r.head.min(slice.len_chars())
         } else {
             r.cursor(slice)
         };
@@ -627,13 +696,8 @@ fn render_statusline(frame: &mut Frame, app: &App, area: Rect) {
 
     let doc = app.active_doc();
     let slice = doc.text.slice(..);
-    let pos = doc.selection.primary().cursor(slice);
-    let total_lines = movement::effective_line_count(slice).max(1);
-    let line = if doc.text.len_chars() == 0 {
-        0
-    } else {
-        doc.text.char_to_line(pos.min(doc.text.len_chars() - 1))
-    };
+    let (pos, line) = primary_cursor_pos_and_line(doc, app.vim.mode);
+    let total_lines = movement::effective_line_count(slice).max(line + 1).max(1);
     let col = pos.saturating_sub(doc.text.line_to_char(line));
     let pct = ((line + 1) * 100) / total_lines;
     let (errs, warns) = doc.diagnostic_counts();
@@ -1269,6 +1333,150 @@ mod tests {
         }
         assert!(right_half.contains("docs/"));
         assert!(right_half.contains("hello.txt"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_line_below_without_trailing_newline_renders_visible_insert_cursor() {
+        let dir = std::env::temp_dir().join(format!("velix-ui-open-below-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("no_eof_nl.txt");
+        std::fs::write(&file, "hello").unwrap();
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut app = App::new(dir.clone(), &[file], tx).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
+
+        // Press `o` to open a new trailing line and enter Insert mode
+        app.handle_crossterm_key(CtKeyEvent::new(CtKeyCode::Char('o'), KeyModifiers::NONE));
+        assert_eq!(app.vim.mode, Mode::Insert);
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+
+        // Gutter width for <= 999 lines with line numbers enabled is 3 digits + 3 = 6
+        let cursor_x = 6u16;
+        let cursor_y = 1u16;
+        let buf = terminal.backend().buffer();
+
+        // Line 2 must be rendered (not `~`), with the Insert cursor block and full-row cursorline bg
+        let row1_gutter: String = (0..cursor_x).map(|x| buf[(x, cursor_y)].symbol()).collect();
+        assert!(row1_gutter.contains('2'), "expected line number 2, got {row1_gutter:?}");
+        assert!(!row1_gutter.contains('~'));
+        assert_eq!(
+            buf[(cursor_x, cursor_y)].bg,
+            app.theme.primary_cursor_style(Mode::Insert).bg.unwrap()
+        );
+        assert_eq!(buf[(cursor_x + 1, cursor_y)].bg, app.theme.cursor_line_bg);
+        assert_eq!(buf[(79, cursor_y)].bg, app.theme.cursor_line_bg);
+
+        // Statusline reports Ln 2, Col 1
+        let status_row: String = (0..80).map(|x| buf[(x, 10)].symbol()).collect();
+        assert!(status_row.contains("INSERT"));
+        assert!(status_row.contains("Ln 2, Col 1"));
+
+        // Native hardware cursor is positioned on the exact Insert cursor cell
+        let hw_pos = terminal.get_cursor_position().unwrap();
+        assert_eq!((hw_pos.x, hw_pos.y), (cursor_x, cursor_y));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_line_above_on_indented_line_and_empty_buffer_show_insert_cursor() {
+        let dir = std::env::temp_dir().join(format!("velix-ui-open-above-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("indented.rs");
+        std::fs::write(&file, "    let x = 1;\n").unwrap();
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut app = App::new(dir.clone(), &[file], tx).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
+
+        // Press `O` to open an indented line above and enter Insert mode
+        app.handle_crossterm_key(CtKeyEvent::new(CtKeyCode::Char('O'), KeyModifiers::SHIFT));
+        assert_eq!(app.vim.mode, Mode::Insert);
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+
+        let cursor_x = 6u16 + 4; // gutter (6) + 4 spaces of auto-indent
+        let cursor_y = 0u16;
+        let buf = terminal.backend().buffer();
+        assert_eq!(
+            buf[(cursor_x, cursor_y)].bg,
+            app.theme.primary_cursor_style(Mode::Insert).bg.unwrap()
+        );
+        assert_eq!(buf[(cursor_x + 1, cursor_y)].bg, app.theme.cursor_line_bg);
+        let status_row: String = (0..80).map(|x| buf[(x, 10)].symbol()).collect();
+        assert!(status_row.contains("Ln 1, Col 5"));
+        let hw_pos = terminal.get_cursor_position().unwrap();
+        assert_eq!((hw_pos.x, hw_pos.y), (cursor_x, cursor_y));
+
+        // Also test `o` on an empty scratch buffer (leaving welcome screen cleanly)
+        let (tx2, _rx2) = mpsc::unbounded_channel();
+        let mut empty_app = App::new(dir.clone(), &[], tx2).unwrap();
+        let mut empty_term = Terminal::new(TestBackend::new(80, 12)).unwrap();
+        empty_app.handle_crossterm_key(CtKeyEvent::new(CtKeyCode::Char('o'), KeyModifiers::NONE));
+        empty_term.draw(|f| draw(f, &mut empty_app)).unwrap();
+        let empty_buf = empty_term.backend().buffer();
+        assert_eq!(
+            empty_buf[(6, 1)].bg,
+            empty_app.theme.primary_cursor_style(Mode::Insert).bg.unwrap()
+        );
+        let empty_hw = empty_term.get_cursor_position().unwrap();
+        assert_eq!((empty_hw.x, empty_hw.y), (6, 1));
+
+        // Every built-in theme defines a distinct Insert cursor color
+        for name in ["monochrome", "catppuccin", "tokyonight", "gruvbox", "helix"] {
+            let theme = crate::theme::Theme::by_name(name).unwrap();
+            assert!(
+                theme.primary_cursor_insert_bg.is_some(),
+                "theme {name} should define primary_cursor_insert_bg"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_line_below_at_bottom_of_long_file_scrolls_and_shows_cursor() {
+        let dir = std::env::temp_dir().join(format!("velix-ui-open-scroll-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("long.txt");
+        let content = (1..=20)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n"); // no trailing newline
+        std::fs::write(&file, content).unwrap();
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut app = App::new(dir.clone(), &[file], tx).unwrap();
+        // Height 8 => editor pane has 6 rows (y = 0..6), status at y = 6, cmd at y = 7
+        let mut terminal = Terminal::new(TestBackend::new(80, 8)).unwrap();
+
+        // Jump to last line with `G`, then open new trailing line with `o`
+        app.handle_crossterm_key(CtKeyEvent::new(CtKeyCode::Char('G'), KeyModifiers::SHIFT));
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        app.handle_crossterm_key(CtKeyEvent::new(CtKeyCode::Char('o'), KeyModifiers::NONE));
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+
+        let hw_pos = terminal.get_cursor_position().unwrap();
+        assert_eq!(hw_pos.x, 6);
+        assert!(hw_pos.y < 6, "cursor row {} must be inside editor viewport", hw_pos.y);
+
+        let buf = terminal.backend().buffer();
+        let cursor_row = hw_pos.y;
+        let row_gutter: String = (0..6).map(|x| buf[(x, cursor_row)].symbol()).collect();
+        assert!(
+            row_gutter.contains("21"),
+            "expected line 21 on cursor row {cursor_row}, got {row_gutter:?}"
+        );
+        assert_eq!(
+            buf[(6, cursor_row)].bg,
+            app.theme.primary_cursor_style(Mode::Insert).bg.unwrap()
+        );
+        assert_eq!(buf[(7, cursor_row)].bg, app.theme.cursor_line_bg);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
