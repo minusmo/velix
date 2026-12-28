@@ -89,7 +89,7 @@ const EX: &[&str] = &[
     "theme", "theme {arg}", "colorscheme", "colorscheme {arg}",
     "Ex", "Ex {arg}", "Explore", "E", "explorer",
     "lsp", "lsp-info", "LspInfo",
-    "update", "Update", "update!", "Update!", "update {arg}",
+    "selfupdate", "SelfUpdate", "selfupdate!", "SelfUpdate!", "selfupdate {arg}",
     "checkupdate", "CheckUpdate", "check-update",
     "h", "help",
     "{line}", "s/", "%s/",

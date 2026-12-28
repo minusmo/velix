@@ -221,10 +221,10 @@ crate::scenarios! {
         }
     }
 
-    ["ex:checkupdate", "ex:CheckUpdate", "ex:check-update", "ex:update {arg}"]
+    ["ex:checkupdate", "ex:CheckUpdate", "ex:check-update", "ex:selfupdate {arg}"]
     fn checkupdate_only_tells_about_a_new_release() {
         let github = GitHub::new(NEW);
-        for command in ["checkupdate", "CheckUpdate", "check-update", "update check"] {
+        for command in ["checkupdate", "CheckUpdate", "check-update", "selfupdate check"] {
             let mut term = github.project.run("velix {file}", &["a.txt"]);
             term.wait_for_text("one");
             term.command(command);
@@ -241,9 +241,9 @@ crate::scenarios! {
         term.wait_for_text("Update check failed");
     }
 
-    ["ex:update", "ex:Update"]
-    fn update_installs_a_new_release_while_editing() {
-        for command in ["update", "Update"] {
+    ["ex:selfupdate", "ex:SelfUpdate"]
+    fn selfupdate_installs_a_new_release_while_editing() {
+        for command in ["selfupdate", "SelfUpdate"] {
             let github = GitHub::new(NEW);
             let mut term = github.project.run("velix {file}", &["a.txt"]);
             term.wait_for_text("one");
@@ -257,13 +257,13 @@ crate::scenarios! {
         }
     }
 
-    ["ex:update", "ex:update!", "ex:Update!"]
+    ["ex:selfupdate", "ex:selfupdate!", "ex:SelfUpdate!"]
     fn only_a_bang_installs_a_release_that_is_not_newer() {
-        for command in ["update!", "Update!"] {
+        for command in ["selfupdate!", "SelfUpdate!"] {
             let github = GitHub::new(OLD);
             let mut term = github.project.run("velix {file}", &["a.txt"]);
             term.wait_for_text("one");
-            term.command("update");
+            term.command("selfupdate");
             term.wait_for_text("Velix is up to date");
             assert_eq!(github.installed(), current());
             term.command(command);
@@ -272,14 +272,27 @@ crate::scenarios! {
         }
     }
 
-    ["ex:update"]
+    ["ex:selfupdate"]
     fn an_update_that_fails_changes_nothing() {
         let github = GitHub::new(NEW);
         fs::write(github.server(CHECKSUMS), format!("{}  {}\n", "0".repeat(64), archive(NEW))).unwrap();
         let mut term = github.project.run("velix {file}", &["a.txt"]);
         term.wait_for_text("one");
-        term.command("update");
+        term.command("selfupdate");
         term.wait_for_text("Update to v99.0.0 failed: SHA-256 mismatch");
+        assert_eq!(github.installed(), current());
+    }
+
+    ["shell:velix {file}"]
+    fn the_command_that_writes_a_changed_file_in_vim_does_not_install_anything() {
+        let github = GitHub::new(NEW);
+        let mut term = github.project.run("velix {file}", &["a.txt"]);
+        term.wait_for_text("one");
+        for command in ["update", "update!", "Update"] {
+            term.command(command);
+            term.wait_for_text(&format!("Unknown command: :{command}"));
+        }
+        assert_eq!(github.log().len(), 0);
         assert_eq!(github.installed(), current());
     }
 
@@ -289,6 +302,7 @@ crate::scenarios! {
         for _ in 0..2 {
             let mut term = github.project.run("velix {file}", &["a.txt"]);
             term.wait_for_text("Update available: v99.0.0");
+            term.wait_for_text("run :selfupdate");
         }
         assert_eq!(github.installed(), current());
         assert_eq!(github.log().len(), 1, "it does not ask again within hours");

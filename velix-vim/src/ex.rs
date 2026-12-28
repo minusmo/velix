@@ -107,7 +107,8 @@ pub fn parse_ex_command(input: &str) -> ExCommand {
         "Ex" | "Explore" | "E" | "explorer" => ExCommand::Explore {
             path: arg.map(ToString::to_string),
         },
-        "update" | "Update" | "update!" | "Update!" => {
+        // Not `update`: in Vim that writes the file if it was changed.
+        "selfupdate" | "SelfUpdate" | "selfupdate!" | "SelfUpdate!" => {
             let force = cmd.ends_with('!');
             let check_only = matches!(arg, Some("check" | "--check" | "status"));
             ExCommand::Update { check_only, force }
@@ -200,21 +201,21 @@ mod tests {
         assert_eq!(parse_ex_command("xa"), ExCommand::WriteQuitAll { force: false });
         assert_eq!(parse_ex_command("xall!"), ExCommand::WriteQuitAll { force: true });
         assert_eq!(
-            parse_ex_command("update"),
+            parse_ex_command("selfupdate"),
             ExCommand::Update {
                 check_only: false,
                 force: false,
             }
         );
         assert_eq!(
-            parse_ex_command("update!"),
+            parse_ex_command("selfupdate!"),
             ExCommand::Update {
                 check_only: false,
                 force: true,
             }
         );
         assert_eq!(
-            parse_ex_command("update check"),
+            parse_ex_command("selfupdate check"),
             ExCommand::Update {
                 check_only: true,
                 force: false,

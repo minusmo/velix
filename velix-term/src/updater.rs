@@ -501,7 +501,7 @@ pub async fn fetch_latest_release(include_prerelease: bool) -> Result<Option<Rel
 }
 
 /// Check if a newer release is available, honoring `UpdateConfig::check_interval_hours`
-/// unless `bypass_cache` is true (e.g. manual `:update` or `velix --check-update`).
+/// unless `bypass_cache` is true (e.g. manual `:selfupdate` or `velix --check-update`).
 pub async fn check_for_update(
     config: &UpdateConfig,
     bypass_cache: bool,
@@ -871,7 +871,7 @@ pub async fn run_cli_check_update(config: &UpdateConfig) -> Result<()> {
                     println!("Install method: cargo install (no prebuilt binary for {target} yet)");
                 }
             }
-            println!("Run `velix --update` (or `:update` inside Velix) to install.");
+            println!("Run `velix --update` (or `:selfupdate` inside Velix) to install.");
         }
         CheckOutcome::UpToDate { current, latest } => {
             if let Some(rel) = latest {

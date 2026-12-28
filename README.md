@@ -40,7 +40,7 @@ cargo install --locked --git https://github.com/minusmo/velix --tag v0.1.0-alpha
 `velix`는 시작 시 백그라운드에서 GitHub Releases를 비차단으로 확인합니다(기본 6시간 간격 캐시, 오프라인 시 조용히 무시, `VELIX_NO_UPDATE_CHECK=1`로 임시 비활성화 가능). 새 버전이 있으면 상태줄에 알림을 표시합니다.
 
 - **수동 확인 / 설치**:
-  - 에디터 내부: `:checkupdate` (또는 `:update check`), `:update` (강제 재설치 `:update!`)
+  - 에디터 내부: `:checkupdate` (또는 `:selfupdate check`), `:selfupdate` (강제 재설치 `:selfupdate!`)
   - CLI: `velix --check-update`, `velix --update` (강제 재설치 `velix --update --force`)
 - **설치 방식**: 현재 플랫폼(`aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`)에 맞는 GitHub Release 프리빌드 바이너리를 `SHA256SUMS.txt` 검증 후 원자적으로 교체하며, 프리빌드 바이너리가 없거나 실행 검증에 실패하면 자동으로 `cargo install --locked --git ... --tag <버전> --force velix-term`으로 폴백합니다.
 - **설정 (`~/.config/velix/config.toml` 또는 `:set`)**:
@@ -94,7 +94,7 @@ cargo run --release -- [파일경로...]
 | `/` / `?` / `n` / `N` / `*` / `#` | 정규식 검색 및 단어 검색 |
 | `y` / `p` (`"+y` / `"+p`) | 시스템 클립보드와 기본 동기화 (`clipboard=unnamedplus`, `:set clipboard=`로 해제, `~/.config/velix/config.toml`에 자동 저장) |
 | `qa` … `q` / `@a` / `@@` / `3@a` | 매크로 녹화 / 재생 / 마지막 매크로 재생 / 횟수 지정 (`qA`는 이어 쓰기, `<C-c>`로 중단) |
-| `:w`, `:wa`, `:q`, `:qa`, `:wq`, `:wqa`/`wqall`/`xa`, `:update`, `:checkupdate`, `:%s/a/b/g`, `:theme`, `:set` | Ex 명령 (`:set`과 `:theme` 변경은 `~/.config/velix/config.toml`에 저장, 강제 실행은 `!`) |
+| `:w`, `:wa`, `:q`, `:qa`, `:wq`, `:wqa`/`wqall`/`xa`, `:selfupdate`, `:checkupdate`, `:%s/a/b/g`, `:theme`, `:set` | Ex 명령 (`:set`과 `:theme` 변경은 `~/.config/velix/config.toml`에 저장, 강제 실행은 `!`) |
 | `:w!` / `:e!` | 디스크에서 바뀐 파일 덮어쓰기 / 다시 읽기 (수정하지 않은 버퍼는 자동으로 다시 읽음) |
 
 ### Helix 엔진 다중 커서 & Tree-sitter 기능

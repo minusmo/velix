@@ -379,7 +379,7 @@ impl App {
                             }
                         } else {
                             self.status_message = format!(
-                                "Update available: {} (current: v{current}) — run :update or velix --update",
+                                "Update available: {} (current: v{current}) — run :selfupdate or velix --update",
                                 latest.tag_name
                             );
                         }
@@ -3381,7 +3381,7 @@ mod tests {
         });
         assert_eq!(f.app.available_update.as_ref().map(|r| r.tag_name.as_str()), Some("v0.1.0-alpha.99"));
         assert!(f.app.status_message.contains("Update available: v0.1.0-alpha.99"));
-        assert!(f.app.status_message.contains(":update"));
+        assert!(f.app.status_message.contains(":selfupdate"));
 
         // Install completion clears pending state and asks to restart
         f.app.update_in_progress = true;
