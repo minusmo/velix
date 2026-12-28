@@ -79,6 +79,8 @@ pub enum Operator {
     Lowercase,
     Uppercase,
     ToggleCase,
+    /// `=`. Not supported yet: it takes its motion, so that those keys do not run as commands.
+    Reindent,
 }
 
 impl Operator {
@@ -92,6 +94,7 @@ impl Operator {
             Operator::Lowercase => "gu",
             Operator::Uppercase => "gU",
             Operator::ToggleCase => "g~",
+            Operator::Reindent => "=",
         }
     }
 }
@@ -252,6 +255,8 @@ enum MotionSpec {
     FindChar { ch: char, dir: Direction, till: bool, repeat: bool },
     AstJump { kind: AstObjectKind, forward: bool },
     Mark { name: char, line_start: bool },
+    /// A match of the last search.
+    SearchMatch { forward: bool },
 }
 
 /// Core Vim modal state machine that executes all edits as Helix-engine `Transaction`s
@@ -575,7 +580,9 @@ impl VimEngine {
     fn process_key(&mut self, doc: &mut Document, key: KeyEvent) -> Vec<EditorEffect> {
         self.failed = false;
         let mut effects = Vec::new();
-        if self.mode == Mode::Normal && !self.replaying_repeat {
+        // The pattern in `d/pattern` belongs to the command too.
+        let in_command = self.mode == Mode::Normal || self.pending.operator.is_some();
+        if in_command && !self.replaying_repeat {
             if self.pending.is_idle() {
                 self.command_keys.clear();
             }
@@ -961,21 +968,25 @@ impl VimEngine {
         match key.code {
             KeyCode::Esc => {
                 self.prompt_buffer.clear();
+                self.pending.clear();
                 self.mode = self.prompt_return;
             }
             KeyCode::Backspace => {
                 if self.prompt_buffer.pop().is_none() {
+                    self.pending.clear();
                     self.mode = self.prompt_return;
                 }
             }
             KeyCode::Enter => {
                 let pattern = std::mem::take(&mut self.prompt_buffer);
                 self.mode = self.prompt_return;
-                if !pattern.is_empty() {
+                if pattern.is_empty() {
+                    self.pending.clear();
+                } else {
                     self.last_search = pattern;
                     self.last_search_forward = forward;
                     self.search_highlight_active = true;
-                    self.jump_search_match(doc, self.cursor(doc), forward, effects);
+                    self.search_motion(doc, forward, effects);
                 }
             }
             KeyCode::Char(c) if !key.ctrl && !key.alt => {
@@ -1183,17 +1194,38 @@ impl VimEngine {
             Some(Operator::Yank) => c == 'y',
             Some(Operator::Indent) => c == '>',
             Some(Operator::Dedent) => c == '<',
+            Some(Operator::Reindent) => c == '=',
             _ => false,
         };
         let plain = !key.ctrl && !key.alt;
-        plain && (doubled || c.is_ascii_digit() || "iahjklwWbBeEgG^$%{}fFtT;,[]'`".contains(c))
+        plain && (doubled || c.is_ascii_digit() || "iahjklwWbBeEgG^$%{}fFtT;,[]'`/?nN".contains(c))
     }
 
     fn open_prompt(&mut self, prompt: Mode) {
-        self.pending.clear();
+        // An operator waits for the match that the search finds.
+        if self.pending.operator.is_none() {
+            self.pending.clear();
+        }
         self.prompt_buffer.clear();
         self.prompt_return = self.mode;
         self.mode = prompt;
+    }
+
+    /// Go to the next match of the last search, or apply the pending operator up to it.
+    fn search_motion(&mut self, doc: &mut Document, forward: bool, effects: &mut Vec<EditorEffect>) {
+        let from = self.cursor(doc);
+        if self.last_search.is_empty() {
+            self.pending.clear();
+            self.failed = true;
+        } else if self.pending.operator.is_none() {
+            self.pending.clear();
+            self.jump_search_match(doc, from, forward, effects);
+        } else if let Err(message) = self.find_match(doc, from, forward) {
+            self.pending.clear();
+            self.fail(effects, message);
+        } else {
+            self.dispatch_motion(doc, MotionSpec::SearchMatch { forward }, effects);
+        }
     }
 
     fn jump_search_match(
@@ -1203,23 +1235,24 @@ impl VimEngine {
         forward: bool,
         effects: &mut Vec<EditorEffect>,
     ) {
-        if self.last_search.is_empty() {
-            self.failed = true;
-            return;
+        match self.find_match(doc, from, forward) {
+            Ok(start) => self.jump_to(doc, start),
+            Err(message) => self.fail(effects, message),
         }
+    }
+
+    /// Where the next match of the last search starts, or why there is none. Searches wrap
+    /// around, so a pattern that matches anywhere is found from everywhere.
+    fn find_match(&self, doc: &Document, from: usize, forward: bool) -> Result<usize, String> {
         let dir = if forward {
             Direction::Forward
         } else {
             Direction::Backward
         };
         match search::find_regex_match(doc.text.slice(..), &self.last_search, from, dir) {
-            Ok(Some((start, _end))) => self.jump_to(doc, start),
-            Ok(None) => {
-                self.fail(effects, format!("Pattern not found: {}", self.last_search));
-            }
-            Err(e) => {
-                self.fail(effects, format!("Invalid regex: {e}"));
-            }
+            Ok(Some((start, _end))) => Ok(start),
+            Ok(None) => Err(format!("Pattern not found: {}", self.last_search)),
+            Err(e) => Err(format!("Invalid regex: {e}")),
         }
     }
 
@@ -1537,7 +1570,8 @@ impl VimEngine {
                 | (Operator::Change, 'c')
                 | (Operator::Yank, 'y')
                 | (Operator::Indent, '>')
-                | (Operator::Dedent, '<') => {
+                | (Operator::Dedent, '<')
+                | (Operator::Reindent, '=') => {
                     self.apply_linewise_operator(doc, op, effects);
                     return;
                 }
@@ -1678,6 +1712,7 @@ impl VimEngine {
             'y' => self.pending.operator = Some(Operator::Yank),
             '>' => self.pending.operator = Some(Operator::Indent),
             '<' => self.pending.operator = Some(Operator::Dedent),
+            '=' if !self.mode.is_visual() => self.pending.operator = Some(Operator::Reindent),
 
             // Helix cursor rotation
             ')' if self.pending.operator.is_none() => {
@@ -1867,14 +1902,8 @@ impl VimEngine {
             '?' => {
                 self.open_prompt(Mode::Search { forward: false });
             }
-            'n' => {
-                self.pending.clear();
-                self.jump_search_match(doc, self.cursor(doc), self.last_search_forward, effects);
-            }
-            'N' => {
-                self.pending.clear();
-                self.jump_search_match(doc, self.cursor(doc), !self.last_search_forward, effects);
-            }
+            'n' => self.search_motion(doc, self.last_search_forward, effects),
+            'N' => self.search_motion(doc, !self.last_search_forward, effects),
             '*' | '#' => {
                 self.pending.clear();
                 let pos = self.cursor(doc);
@@ -2405,6 +2434,8 @@ impl VimEngine {
                     pos
                 }
             }
+            MotionSpec::SearchMatch { forward } => (0..count)
+                .fold(pos, |pos, _| self.find_match(doc, pos, *forward).unwrap_or(pos)),
         }
     }
 
@@ -2548,7 +2579,7 @@ impl VimEngine {
         self.execute_repeatable_operator(doc, op, &ranges, cursors, true, reg, effects);
     }
 
-    /// Run a Normal-mode operator and record it for `.`. Yanks are not repeatable, and
+    /// Run a Normal-mode operator and record it for `.`. Yanks and `=` are not repeatable, and
     /// `c` keeps recording until Insert mode ends.
     #[allow(clippy::too_many_arguments)]
     fn execute_repeatable_operator(
@@ -2561,11 +2592,12 @@ impl VimEngine {
         reg: Option<char>,
         effects: &mut Vec<EditorEffect>,
     ) {
-        if op != Operator::Yank {
+        let repeatable = !matches!(op, Operator::Yank | Operator::Reindent);
+        if repeatable {
             self.begin_repeat_recording();
         }
         self.execute_operator_on_ranges(doc, op, ranges, cursors, linewise, reg, effects);
-        if op != Operator::Yank && op != Operator::Change {
+        if repeatable && op != Operator::Change {
             self.finish_repeat_recording();
         }
     }
@@ -2727,9 +2759,9 @@ impl VimEngine {
                     .transform(|r| Range::point(movement::move_first_non_whitespace(slice, r.head)));
             }
             Operator::Lowercase | Operator::Uppercase | Operator::ToggleCase => {
-                let edits: Vec<_> = ranges
-                    .iter()
-                    .map(|&(a, b)| {
+                let edits: Vec<_> = merge_overlapping(ranges)
+                    .into_iter()
+                    .map(|(a, b)| {
                         let orig = doc.text.slice(a..b).to_string();
                         let transformed = match op {
                             Operator::Lowercase => orig.to_lowercase(),
@@ -2753,6 +2785,7 @@ impl VimEngine {
                 doc.commit(tx.with_selection(cursors));
                 doc.selection = doc.selection.clone().clamp(doc.text.len_chars());
             }
+            Operator::Reindent => self.fail(effects, "= is not supported yet".into()),
         }
     }
 
@@ -3223,6 +3256,20 @@ fn with_count(keys: &[KeyEvent], count: usize) -> Vec<KeyEvent> {
 
 fn is_blank_line(slice: RopeSlice, line: usize) -> bool {
     slice.line(line).chars().all(char::is_whitespace)
+}
+
+/// Join the ranges that overlap, so that text which several cursors reach is replaced once.
+fn merge_overlapping(ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut sorted = ranges.to_vec();
+    sorted.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (from, to) in sorted {
+        match merged.last_mut() {
+            Some(last) if from < last.1 => last.1 = last.1.max(to),
+            _ => merged.push((from, to)),
+        }
+    }
+    merged
 }
 
 fn starts_of(ranges: &[(usize, usize)]) -> Selection {

@@ -1,6 +1,7 @@
 //! Operators with every motion and text object.
 
 use crate::harness::Editor;
+use velix_vim::Mode;
 
 crate::cases! {
     in "a.txt";
@@ -73,6 +74,44 @@ crate::cases! {
     delete_to_an_exact_mark ["operator:`{mark}"] "a|bcd", "ma$d`a" => "a|d";
     delete_with_a_count_after_the_operator ["operator:{count}"] "|a b c d", "d2w" => "|c d";
     counts_before_and_after_the_operator_multiply ["normal:{count}", "operator:{count}"] "|a b c d e", "2d2w" => "|e";
+
+    delete_to_a_match ["operator:/", "search:<CR>"] "|one two\nx two\n", "d/two<CR>" => "|two\nx two\n";
+    delete_back_to_a_match ["operator:?"] "one two |three\n", "d?two<CR>" => "one |three\n";
+    change_to_a_match ["operator:/"] "|one two\nx two\n", "c/two<CR>X<Esc>" => "|Xtwo\nx two\n";
+    yank_to_a_match_keeps_the_cursor ["operator:/"] "|one two\n", "y/two<CR>P" => "one| one two\n";
+    yank_back_to_a_match_moves_the_cursor ["operator:?"] "one two |three\n", "y?two<CR>P" => "one two| two three\n";
+    uppercase_to_a_match ["operator:/"] "|one two three\n", "gU/three<CR>" => "|ONE TWO three\n";
+    indent_to_a_match ["operator:/"] "|a\nb x\nc\n", ">/x<CR>" => "    |a\n    b x\nc\n";
+    delete_to_a_match_into_a_register ["operator:/"] "|one two\n", "\"ad/two<CR>\"ap" => "tone| wo\n";
+    delete_to_a_match_at_a_line_start_keeps_the_line_break ["operator:/"] "a |b\nc d\n", "d/c<CR>" => "a| \nc d\n";
+    delete_whole_lines_to_a_match ["operator:/"] "  |a b\nc d\n", "d/c<CR>" => "|c d\n";
+    delete_over_a_line_break_to_a_match ["operator:/"] "a |b\nc d\n", "d/d<CR>" => "a |d\n";
+    delete_to_a_match_wraps_around ["operator:/"] "one |two\n", "d/one<CR>" => "|two\n";
+    delete_nothing_to_the_match_under_the_cursor ["operator:/"] "|one two\n", "d/one<CR>" => "|one two\n";
+    delete_to_the_second_match ["operator:/", "operator:{count}"] "|a x b x c\n", "d2/x<CR>" => "|x c\n";
+    counts_around_the_operator_multiply_for_a_match ["operator:/", "normal:{count}"] "|x x x x x x\n", "2d2/x<CR>" => "|x x\n";
+    delete_to_the_next_match ["operator:n"] "|a x b x c x d\n", "/x<CR>dn" => "a |x c x d\n";
+    delete_to_the_previous_match ["operator:N"] "|a x b x c x d\n", "/x<CR>ndN" => "a |x c x d\n";
+    delete_in_the_direction_of_the_search ["operator:n"] "a x b x c |x d\n", "?x<CR>dn" => "a |x c x d\n";
+    delete_to_the_second_next_match ["operator:n"] "|a x b x c x d\n", "/x<CR>d2n" => "a |x d\n";
+    delete_to_a_match_is_repeated ["operator:/", "normal:."] "|a x b x c x d\n", "d/x<CR>." => "|x c x d\n";
+    delete_to_a_match_is_repeated_with_a_count ["operator:/", "normal:."] "|a x b x c x d\n", "d/x<CR>2." => "|x d\n";
+    change_to_a_match_is_repeated ["operator:/", "normal:."] "|a x b x c\n", "c/x<CR>N<Esc>w." => "Nx |Nx c\n";
+    delete_to_a_match_is_one_undo_step ["operator:/", "normal:u"] "|a x b x c\n", "d/x<CR>u" => "|a x b x c\n";
+    delete_to_a_match_in_a_macro ["operator:/", "normal:@{reg}"] "|a x b x c x d\n", "qad/x<CR>q@a" => "|x c x d\n";
+    delete_to_a_match_from_every_cursor ["operator:/"] "|one two\n|six two\n", "d/two<CR>" => "|two\n|two\n";
+    uppercase_from_two_cursors_to_the_same_match ["operator:/"] "|one |two x\n", "gU/x<CR>" => "|ONE |TWO x\n";
+    uppercase_from_two_cursors_to_the_same_line_end ["operator:$"] "|one |two\n", "gU$" => "|ONE |TWO\n";
+    escape_in_the_search_gives_up_the_operator ["operator:/", "search:<Esc>"] "|one two\n", "d/two<Esc>x" => "|ne two\n";
+    backspace_out_of_the_search_gives_up_the_operator ["operator:/", "search:<BS>"] "|one two\n", "d/t<BS><BS>w" => "one |two\n";
+    an_empty_search_gives_up_the_operator ["operator:/", "search:<CR>"] "|one two\n", "d/<CR>w" => "one |two\n";
+    next_match_without_a_search_gives_up_the_operator ["operator:n"] "|one two\n", "dnw" => "one |two\n";
+
+    equals_takes_its_motion_and_does_nothing ["normal:=", "operator:j"] "|b\n  a\n", "=j" => "|b\n  a\n";
+    equals_takes_its_text_object_and_does_nothing ["normal:=", "operator:ip"] "|b\n  a\n", "=ip" => "|b\n  a\n";
+    double_equals_does_nothing ["operator:="] "|b\n  a\n", "==" => "|b\n  a\n";
+    equals_takes_its_search_and_does_nothing ["normal:=", "operator:/"] "|b\n  a\n", "=/a<CR>" => "|b\n  a\n";
+    equals_is_not_repeated ["normal:=", "normal:."] "|abc\n", "x==." => "|c\n";
 
     delete_inside_a_word ["operator:iw"] "foo.b|ar baz", "diw" => "foo.| baz";
     delete_around_a_word ["operator:aw"] "one t|wo three", "daw" => "one |three";
@@ -201,9 +240,9 @@ crate::cases! {
 crate::scenarios! {
     ["operator:d", "operator:c", "operator:y", "operator:>", "operator:<lt>"]
     fn an_operator_is_only_doubled_by_its_own_key() {
-        let operators = ["d", "c", "y", ">", "<lt>", "gu", "gU", "g~"];
+        let operators = ["d", "c", "y", ">", "<lt>", "gu", "gU", "g~", "="];
         for first in operators {
-            for second in ["d", "c", "y", ">", "<lt>"] {
+            for second in ["d", "c", "y", ">", "<lt>", "="] {
                 if first == second {
                     continue;
                 }
@@ -215,6 +254,44 @@ crate::scenarios! {
                 ed.press("l");
                 assert_eq!(ed.text(), "  aB\nc\n", "after {first}{second}l");
             }
+        }
+    }
+
+    ["operator:/", "operator:n"]
+    fn a_search_that_finds_nothing_changes_nothing_and_says_so() {
+        for (keys, status) in [
+            ("d/zzz<CR>", "Pattern not found: zzz"),
+            ("c/zzz<CR>", "Pattern not found: zzz"),
+            ("/zzz<CR>dn", "Pattern not found: zzz"),
+            ("d/(<CR>", "Invalid regex"),
+        ] {
+            let mut ed = Editor::new("|one two\n");
+            ed.press(keys);
+            assert_eq!(ed.state(), "|one two\n", "after {keys}");
+            assert_eq!(ed.mode(), Mode::Normal, "after {keys}");
+            ed.assert_status(status);
+            ed.press("w");
+            assert_eq!(ed.state(), "one |two\n", "after {keys}w");
+        }
+    }
+
+    ["operator:/"]
+    fn a_search_that_finds_nothing_stops_a_macro() {
+        let mut ed = Editor::new("|one x two\n");
+        ed.press("qad/x<CR>iN<Esc>q");
+        assert_eq!(ed.text(), "Nx two\n");
+        ed.press("0cwone<Esc>0@a");
+        assert_eq!(ed.state(), "|one two\n");
+    }
+
+    ["normal:=", "operator:=", "operator:ip"]
+    fn equals_says_that_it_is_not_supported() {
+        for keys in ["==", "=j", "=ip", "=G", "=/b<CR>"] {
+            let mut ed = Editor::new("|a\nb\n");
+            ed.press(keys);
+            ed.assert_status("= is not supported yet");
+            assert_eq!(ed.state(), "|a\nb\n", "after {keys}");
+            assert_eq!(ed.mode(), Mode::Normal, "after {keys}");
         }
     }
 }

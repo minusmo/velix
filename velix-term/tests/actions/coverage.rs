@@ -67,7 +67,7 @@ fn every_action_is_covered_by_a_test() {
 /// How to get into every context: keys for the mode, and the start of an unfinished command.
 const CONTEXTS: &[(&str, &[&str])] = &[
     ("", &["", "g", "z", "[", "]", "<C-w>", "<Space>", "\""]),
-    ("", &["d", "dg", "d[", "d]", "di", "da", "c", "ci", "y", "ya", ">", "<lt>", "gu", "gU", "g~"]),
+    ("", &["d", "dg", "d[", "d]", "di", "da", "c", "ci", "y", "ya", ">", "<lt>", "gu", "gU", "g~", "="]),
     ("v", &["", "g", "z", "[", "]", "<C-w>", "<Space>", "i", "a"]),
     ("V", &["", "g", "z", "[", "]", "<C-w>", "<Space>", "i", "a"]),
     ("<C-v>", &["", "g", "z", "[", "]", "<C-w>", "<Space>", "i", "a"]),
@@ -75,6 +75,7 @@ const CONTEXTS: &[(&str, &[&str])] = &[
     ("R", &[""]),
     (":", &["", "x"]),
     ("/", &["", "x"]),
+    ("d/", &["", "x"]),
     ("Vs", &["", "x"]),
     ("<Space>f", &["", "a"]),
     ("<Space>?", &[""]),

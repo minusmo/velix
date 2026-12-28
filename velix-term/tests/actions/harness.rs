@@ -732,7 +732,7 @@ fn pending(app: &App) -> (bool, String, bool) {
     let digits = |s: &str| s.len() - s.trim_start_matches(|c: char| c.is_ascii_digit()).len();
     let mut count = digits(rest);
     rest = &rest[count..];
-    let operator = ["gu", "gU", "g~", "d", "c", "y", ">", "<"]
+    let operator = ["gu", "gU", "g~", "d", "c", "y", ">", "<", "="]
         .into_iter()
         .find(|op| rest.starts_with(op) && rest != "<C-w>" && rest != "<Space>");
     if let Some(op) = operator {

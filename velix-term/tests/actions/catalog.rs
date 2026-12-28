@@ -47,7 +47,7 @@ pub const COMMON: &[&str] = &[
 
 const NORMAL: &[&str] = &[
     // Operators
-    "d", "c", "y", ">", "<lt>", "gu", "gU", "g~",
+    "d", "c", "y", ">", "<lt>", "gu", "gU", "g~", "=",
     // Edits
     "D", "C", "Y", "x", "X", "s", "S", "r{char}", "R", "~",
     "p", "P", "u", "<C-r>", ".",
@@ -56,8 +56,10 @@ const NORMAL: &[&str] = &[
     "<Paste>",
 ];
 
-/// The doubled operator that applies to whole lines, and giving up.
-const OPERATOR: &[&str] = &["d", "c", "y", ">", "<lt>", "<Esc>", "<Paste>"];
+/// The doubled operator that applies to whole lines, searching for where it ends, and giving up.
+const OPERATOR: &[&str] = &[
+    "d", "c", "y", ">", "<lt>", "=", "/", "?", "n", "N", "<Esc>", "<Paste>",
+];
 
 const VISUAL: &[&str] = &[
     "d", "x", "c", "y", "Y", ">", "<lt>", "~", "u", "U", "gu", "gU", "g~", "p", "P",
