@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [0.1.0-beta.2] - 2026-12-29
+
 ### 추가
 
 - 연산자 뒤에 검색을 쓸 수 있습니다: `d/패턴`, `c?패턴`, `dn`, `yN` 등. 카운트(`d2/x`), `.` 반복, 매크로, 멀티커서를 지원합니다. 전에는 `d/`만 취소되고 뒤에 친 패턴이 일반 명령으로 실행되어 글이 바뀔 수 있었습니다.
@@ -247,6 +249,7 @@
 - TypeScript 파일은 JavaScript 문법으로, C++ 파일은 C 문법으로 강조합니다. Java와 Zig는 구문 강조가 없습니다.
 - 사전 빌드 바이너리는 macOS와 Linux(각각 `x86_64`, `aarch64`)만 제공합니다. Linux와 Windows에서는 테스트하지 않았습니다.
 
+[0.1.0-beta.2]: https://github.com/minusmo/velix/compare/v0.1.0-beta.1...v0.1.0-beta.2
 [0.1.0-beta.1]: https://github.com/minusmo/velix/compare/v0.1.0-alpha.14...v0.1.0-beta.1
 [0.1.0-alpha.14]: https://github.com/minusmo/velix/compare/v0.1.0-alpha.13...v0.1.0-alpha.14
 [0.1.0-alpha.13]: https://github.com/minusmo/velix/compare/v0.1.0-alpha.12...v0.1.0-alpha.13
