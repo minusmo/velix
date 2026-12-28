@@ -1,6 +1,9 @@
 use ropey::RopeSlice;
 
-use crate::movement::{categorize_char, effective_line_count, line_len_no_newline, CharCategory};
+use crate::movement::{
+    categorize_char, effective_line_count, is_line_break, line_end_exclusive, line_len_no_newline,
+    move_next_word_end, CharCategory,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextObjectType {
@@ -21,6 +24,10 @@ pub fn word_object(
     }
     let pos = pos.min(len - 1);
     let cat = categorize_char(slice.char(pos));
+    if cat == CharCategory::Eol {
+        // The word on an empty line is empty.
+        return Some((pos, pos));
+    }
 
     let same_class = |c: char| -> bool {
         let cc = categorize_char(c);
@@ -44,21 +51,40 @@ pub fn word_object(
         end += 1;
     }
 
-    if obj_type == TextObjectType::Around && cat != CharCategory::Whitespace {
-        let mut trail_end = end;
-        while trail_end < len && categorize_char(slice.char(trail_end)) == CharCategory::Whitespace {
-            trail_end += 1;
-        }
-        if trail_end > end {
-            end = trail_end;
-        } else {
-            while start > 0 && categorize_char(slice.char(start - 1)) == CharCategory::Whitespace {
-                start -= 1;
+    if obj_type == TextObjectType::Around {
+        if cat == CharCategory::Whitespace {
+            // The spaces belong to the word after them.
+            let word_end = move_next_word_end(slice, end - 1, long, 1);
+            if slice.char(word_end).is_whitespace() {
+                return None;
             }
+            return Some((start, word_end + 1));
         }
+        return Some(with_surrounding_space(slice, start, end));
     }
 
     Some((start, end))
+}
+
+/// Add the spaces after `start..end`, or those before it if there are none. Indentation stays.
+fn with_surrounding_space(slice: RopeSlice, start: usize, end: usize) -> (usize, usize) {
+    let is_space = |pos: usize| categorize_char(slice.char(pos)) == CharCategory::Whitespace;
+    let mut trail_end = end;
+    while trail_end < slice.len_chars() && is_space(trail_end) {
+        trail_end += 1;
+    }
+    if trail_end > end {
+        return (start, trail_end);
+    }
+    let line_start = slice.line_to_char(slice.char_to_line(start));
+    let mut lead_start = start;
+    while lead_start > line_start && is_space(lead_start - 1) {
+        lead_start -= 1;
+    }
+    if lead_start == line_start {
+        lead_start = start;
+    }
+    (lead_start, end)
 }
 
 /// Paired delimiters: `()`, `{}`, `[]`, `<>` with proper nesting depth.
@@ -127,8 +153,24 @@ pub fn surround_pair_object(
     let close_pos = close_pos?;
 
     match obj_type {
-        TextObjectType::Inside => Some((open_pos + 1, close_pos)),
+        TextObjectType::Inside => Some(without_outer_lines(slice, open_pos + 1, close_pos)),
         TextObjectType::Around => Some((open_pos, close_pos + 1)),
+    }
+}
+
+/// Like Vim, leave the line break after an opening delimiter and the indentation before the
+/// closing one alone, so that the delimiters stay on their own lines.
+fn without_outer_lines(slice: RopeSlice, start: usize, end: usize) -> (usize, usize) {
+    let close_line = slice.char_to_line(end);
+    let close_line_start = slice.line_to_char(close_line);
+    let starts_line = is_line_break(slice.char(start));
+    let start = if starts_line { slice.line_to_char(slice.char_to_line(start) + 1) } else { start };
+    let ends_line = close_line_start >= start
+        && slice.slice(close_line_start..end).chars().all(char::is_whitespace);
+    match (starts_line, ends_line) {
+        (_, false) => (start, end),
+        (true, true) => (start, close_line_start),
+        (false, true) => (start, line_end_exclusive(slice, close_line - 1)),
     }
 }
 
@@ -188,7 +230,7 @@ pub fn quote_object(
 
     match obj_type {
         TextObjectType::Inside => Some((a + 1, b)),
-        TextObjectType::Around => Some((a, b + 1)),
+        TextObjectType::Around => Some(with_surrounding_space(slice, a, b + 1)),
     }
 }
 
@@ -222,7 +264,15 @@ pub fn paragraph_object(
         end_line += 1;
     }
 
-    if obj_type == TextObjectType::Around && !cur_blank {
+    if obj_type == TextObjectType::Around && cur_blank {
+        // The blank lines belong to the paragraph after them.
+        if end_line + 1 >= total {
+            return None;
+        }
+        while end_line + 1 < total && !is_blank(end_line + 1) {
+            end_line += 1;
+        }
+    } else if obj_type == TextObjectType::Around {
         let orig_end = end_line;
         while end_line + 1 < total && is_blank(end_line + 1) {
             end_line += 1;

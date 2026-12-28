@@ -6,7 +6,7 @@ use anyhow::Result;
 use crossterm::event::{KeyCode as CtKeyCode, KeyEvent as CtKeyEvent, KeyModifiers};
 use tokio::sync::mpsc;
 use velix_core::{
-    movement, Assoc, DiskStatus, Document, DocumentId, LanguageId, Range, Selection, Syntax,
+    movement, Assoc, DiskStatus, Document, DocumentId, LanguageId, Range, Syntax,
     Transaction,
 };
 use velix_lsp::{CompletionCandidate, LspEvent, LspManager};
@@ -487,13 +487,13 @@ impl App {
         match self.open_or_find_doc(path) {
             Ok(doc_id) => {
                 let switched = self.panes[self.active_pane].doc_id != doc_id;
-                self.panes[self.active_pane].doc_id = doc_id;
+                self.show_buffer(doc_id);
                 if switched {
                     self.panes[self.active_pane].scroll_row = 0;
                     self.panes[self.active_pane].scroll_col = 0;
                 }
                 if let Some(target_line) = line {
-                    if let Some(doc) = self.doc_by_id_mut(doc_id) {
+                    if let Some(doc) = self.doc_by_id(doc_id) {
                         let slice = doc.text.slice(..);
                         let total = movement::effective_line_count(slice);
                         let l = target_line.min(total.saturating_sub(1));
@@ -503,7 +503,7 @@ impl App {
                             .map(|u16_c| utf16_col_to_char(slice.line(l), u16_c))
                             .unwrap_or(0)
                             .min(llen.saturating_sub(1));
-                        doc.selection = Selection::point(ls + char_col);
+                        self.jump_to(ls + char_col);
                     }
                 }
                 self.ensure_cursor_visible(self.active_pane);
@@ -513,6 +513,30 @@ impl App {
                 self.fail(format!("Failed to open {}: {e}", path.display()));
             }
         }
+    }
+
+    /// Show a buffer in the active pane. Visual mode ends if it was about another buffer.
+    fn show_buffer(&mut self, id: DocumentId) {
+        let current = self.active_doc_id();
+        if id != current {
+            self.vim.leave_visual(find_doc(&mut self.documents, current));
+            self.panes[self.active_pane].doc_id = id;
+        }
+    }
+
+    /// Make a pane the active one. Visual mode ends if it was about another buffer.
+    fn focus_pane(&mut self, pane: usize) {
+        let current = self.active_doc_id();
+        if self.panes[pane].doc_id != current {
+            self.vim.leave_visual(find_doc(&mut self.documents, current));
+        }
+        self.active_pane = pane;
+    }
+
+    /// Move the cursor of the active buffer, extending the selection in Visual mode.
+    fn jump_to(&mut self, pos: usize) {
+        let id = self.active_doc_id();
+        self.vim.jump_to(find_doc(&mut self.documents, id), pos);
     }
 
     pub fn handle_crossterm_key(&mut self, ct_key: CtKeyEvent) {
@@ -534,6 +558,13 @@ impl App {
                 }
                 _ => {}
             }
+            return;
+        }
+
+        // Alt with a character is no command and no text in the picker and the explorer.
+        let alt_char = ct_key.modifiers.contains(KeyModifiers::ALT)
+            && matches!(ct_key.code, CtKeyCode::Char(_));
+        if alt_char && (self.picker.is_some() || (self.explorer_open && self.explorer_focused)) {
             return;
         }
 
@@ -816,14 +847,14 @@ impl App {
             }
             PickerTarget::Buffer(doc_id) => {
                 if self.doc_by_id(doc_id).is_some() {
-                    self.panes[self.active_pane].doc_id = doc_id;
+                    self.show_buffer(doc_id);
                     self.ensure_cursor_visible(self.active_pane);
                 }
             }
             PickerTarget::CurrentLine(line) => {
-                let doc = self.active_doc_mut();
+                let doc = self.active_doc();
                 let pos = movement::move_to_line(doc.text.slice(..), line + 1);
-                doc.selection = Selection::point(pos);
+                self.jump_to(pos);
                 self.ensure_cursor_visible(self.active_pane);
             }
         }
@@ -1043,19 +1074,14 @@ impl App {
                 ex.pending_ctrl_w = false;
             }
             match (self.options.explorer_position, key.code) {
-                (
-                    ExplorerPosition::Left,
-                    CtKeyCode::Char('l') | CtKeyCode::Char('w') | CtKeyCode::Right,
-                ) => {
+                (_, CtKeyCode::Char('w'))
+                | (ExplorerPosition::Left, CtKeyCode::Char('l') | CtKeyCode::Right) => {
                     self.explorer_focused = false;
-                    self.active_pane = 0;
+                    self.focus_pane(0);
                 }
-                (
-                    ExplorerPosition::Right,
-                    CtKeyCode::Char('h') | CtKeyCode::Char('w') | CtKeyCode::Left,
-                ) => {
+                (ExplorerPosition::Right, CtKeyCode::Char('h') | CtKeyCode::Left) => {
                     self.explorer_focused = false;
-                    self.active_pane = self.panes.len().saturating_sub(1);
+                    self.focus_pane(self.panes.len() - 1);
                 }
                 (_, CtKeyCode::Char('q') | CtKeyCode::Char('c')) => {
                     self.close_explorer();
@@ -1099,11 +1125,11 @@ impl App {
                 }
                 CtKeyCode::Char('l') if self.options.explorer_position == ExplorerPosition::Left => {
                     self.explorer_focused = false;
-                    self.active_pane = 0;
+                    self.focus_pane(0);
                 }
                 CtKeyCode::Char('h') if self.options.explorer_position == ExplorerPosition::Right => {
                     self.explorer_focused = false;
-                    self.active_pane = self.panes.len().saturating_sub(1);
+                    self.focus_pane(self.panes.len() - 1);
                 }
                 _ => {}
             }
@@ -1831,10 +1857,10 @@ impl App {
                 } else if self.panes.len() > 1 {
                     match dir {
                         WindowDir::Left | WindowDir::Up => {
-                            self.active_pane = self.active_pane.saturating_sub(1);
+                            self.focus_pane(self.active_pane.saturating_sub(1));
                         }
                         WindowDir::Right | WindowDir::Down => {
-                            self.active_pane = (self.active_pane + 1).min(self.panes.len() - 1);
+                            self.focus_pane((self.active_pane + 1).min(self.panes.len() - 1));
                         }
                     }
                 }
@@ -1843,11 +1869,13 @@ impl App {
                 if self.explorer_open && self.active_pane + 1 >= self.panes.len() {
                     self.explorer_focused = true;
                 } else if !self.panes.is_empty() {
-                    self.active_pane = (self.active_pane + 1) % self.panes.len();
+                    self.focus_pane((self.active_pane + 1) % self.panes.len());
                 }
             }
             EditorEffect::WindowClose => {
                 if self.panes.len() > 1 {
+                    let id = self.active_doc_id();
+                    self.vim.leave_visual(find_doc(&mut self.documents, id));
                     self.panes.remove(self.active_pane);
                     if self.active_pane >= self.panes.len() {
                         self.active_pane = self.panes.len() - 1;
@@ -2054,7 +2082,7 @@ impl App {
             let pos = if self.vim.mode == Mode::Insert {
                 doc.selection.primary().head.min(doc.text.len_chars())
             } else {
-                doc.selection.primary().cursor(slice)
+                self.vim.cursor(doc)
             };
             let line = if doc.text.len_chars() == 0 {
                 0
@@ -2084,12 +2112,12 @@ impl App {
     }
 
     fn jump_diagnostic(&mut self, forward: bool) {
-        let doc = self.active_doc_mut();
+        let doc = self.active_doc();
         if doc.diagnostics.is_empty() {
             self.status_message = "No diagnostics in current buffer".into();
             return;
         }
-        let pos = doc.selection.primary().cursor(doc.text.slice(..));
+        let pos = self.vim.cursor(doc);
         let cur_line = doc
             .text
             .char_to_line(pos.min(doc.text.len_chars().saturating_sub(1)));
@@ -2111,7 +2139,7 @@ impl App {
             let line = d.start_line.min(doc.text.len_lines().saturating_sub(1));
             let ls = doc.text.line_to_char(line);
             let char_col = utf16_col_to_char(doc.text.slice(..).line(line), d.start_col);
-            doc.selection = Selection::point(ls + char_col);
+            self.jump_to(ls + char_col);
             self.status_message = format!("Ln {}: {}", d.start_line + 1, d.message);
         }
     }
@@ -2137,18 +2165,22 @@ impl App {
         } else {
             velix_core::Direction::Backward
         };
-        let doc = self.active_doc_mut();
-        let slice = doc.text.slice(..);
-        doc.selection = doc.selection.clone().transform(|r| {
-            let (p, _) = movement::move_vertically(slice, r.cursor(slice), dir, step, None, false);
-            velix_core::Range::point(p)
-        });
+        self.move_cursors_vertically(dir, step);
         let pane = &mut self.panes[self.active_pane];
         if sign > 0 {
             pane.scroll_row = pane.scroll_row.saturating_add(step);
         } else {
             pane.scroll_row = pane.scroll_row.saturating_sub(step);
         }
+    }
+
+    fn move_cursors_vertically(&mut self, dir: velix_core::Direction, lines: usize) {
+        let id = self.active_doc_id();
+        let doc = find_doc(&mut self.documents, id);
+        let text = doc.text.clone();
+        self.vim.move_cursors(doc, |pos| {
+            movement::move_vertically(text.slice(..), pos, dir, lines, None, false).0
+        });
     }
 
     fn scroll_lines(&mut self, delta: isize) {
@@ -2183,19 +2215,14 @@ impl App {
             .saturating_sub(off + 1)
             .min(total_lines - 1);
 
-        let mode = self.vim.mode;
-        let Some(doc) = self.doc_by_id_mut(doc_id) else {
-            return;
-        };
-        let slice = doc.text.slice(..);
-        let len = slice.len_chars();
+        let doc = self.active_doc();
+        let len = doc.text.len_chars();
         if len == 0 {
             return;
         }
-
-        let primary_pos = doc.selection.primary().cursor(slice);
-        let cur_line = slice
-            .char_to_line(primary_pos.min(len.saturating_sub(1)))
+        let cur_line = doc
+            .text
+            .char_to_line(self.vim.cursor(doc).min(len - 1))
             .min(total_lines - 1);
 
         let target_line = if delta > 0 && cur_line < min_line {
@@ -2213,49 +2240,7 @@ impl App {
             } else {
                 velix_core::Direction::Backward
             };
-            let new_sel = doc.selection.clone().transform(|r| {
-                let pos = r.cursor(slice);
-                let (new_pos, _) =
-                    movement::move_vertically(slice, pos, dir, line_diff, None, false);
-                match mode {
-                    Mode::Visual => {
-                        let anchor_char = if r.head >= r.anchor {
-                            r.anchor
-                        } else {
-                            r.anchor.saturating_sub(1)
-                        };
-                        if new_pos >= anchor_char {
-                            velix_core::Range::new(anchor_char, (new_pos + 1).min(len))
-                        } else {
-                            velix_core::Range::new((anchor_char + 1).min(len), new_pos)
-                        }
-                    }
-                    Mode::VisualLine => {
-                        let anchor_char = if r.head >= r.anchor {
-                            r.anchor
-                        } else {
-                            r.anchor.saturating_sub(1)
-                        };
-                        let a_line = slice.char_to_line(anchor_char.min(len.saturating_sub(1)));
-                        let t_line = slice.char_to_line(new_pos.min(len.saturating_sub(1)));
-                        let lo = a_line.min(t_line);
-                        let hi = a_line.max(t_line);
-                        let s = slice.line_to_char(lo);
-                        let e = if hi + 1 < slice.len_lines() {
-                            slice.line_to_char(hi + 1)
-                        } else {
-                            len
-                        };
-                        if t_line >= a_line {
-                            velix_core::Range::new(s, e)
-                        } else {
-                            velix_core::Range::new(e, s)
-                        }
-                    }
-                    _ => velix_core::Range::point(new_pos),
-                }
-            });
-            doc.selection = new_sel;
+            self.move_cursors_vertically(dir, line_diff);
         }
     }
 

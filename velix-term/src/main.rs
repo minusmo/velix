@@ -1,12 +1,3 @@
-mod app;
-mod clipboard;
-mod config;
-mod explorer;
-mod picker;
-mod theme;
-mod ui;
-mod updater;
-
 use std::io;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -26,11 +17,11 @@ use ratatui::Terminal;
 use tokio::sync::mpsc;
 use tokio::time::MissedTickBehavior;
 use velix_lsp::LspEvent;
+use velix_term::app::App;
+use velix_term::clipboard::SystemClipboard;
+use velix_term::updater::{self, UpdateEvent};
+use velix_term::{config, ui};
 use velix_vim::Mode;
-
-use crate::app::App;
-use crate::clipboard::SystemClipboard;
-use crate::updater::UpdateEvent;
 
 /// How often open files are checked for changes made by other programs.
 const DISK_POLL_INTERVAL: Duration = Duration::from_millis(500);

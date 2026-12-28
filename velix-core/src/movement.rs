@@ -197,17 +197,13 @@ pub fn move_first_non_whitespace(slice: RopeSlice, pos: usize) -> usize {
     start + len.saturating_sub(1)
 }
 
-/// Last character of the line (`$`).
-pub fn move_line_end(slice: RopeSlice, pos: usize, allow_eol: bool) -> usize {
-    if slice.len_chars() == 0 {
-        return 0;
-    }
-    let line_idx = slice.char_to_line(pos.min(slice.len_chars().saturating_sub(1)));
-    if allow_eol {
-        line_end_exclusive(slice, line_idx)
-    } else {
-        line_last_char_idx(slice, line_idx)
-    }
+fn is_blank(c: char) -> bool {
+    matches!(categorize_char(c), CharCategory::Whitespace | CharCategory::Eol)
+}
+
+/// Whether `pos` is on a line without any characters. Word motions stop there like in Vim.
+fn is_empty_line_at(slice: RopeSlice, pos: usize) -> bool {
+    is_line_break(slice.char(pos)) && slice.line_to_char(slice.char_to_line(pos)) == pos
 }
 
 /// Vim `w` / `W`: move to start of next word / WORD.
@@ -216,9 +212,11 @@ pub fn move_next_word_start(slice: RopeSlice, mut pos: usize, long: bool, count:
     if len == 0 {
         return 0;
     }
+    // The line break at the end of the text is no place for the cursor.
+    let last = line_last_char_idx(slice, effective_line_count(slice) - 1);
     for _ in 0..count {
-        if pos >= len.saturating_sub(1) {
-            return len.saturating_sub(1);
+        if pos >= last {
+            return last;
         }
         let start_cat = categorize_char(slice.char(pos));
         if start_cat != CharCategory::Whitespace && start_cat != CharCategory::Eol {
@@ -236,17 +234,15 @@ pub fn move_next_word_start(slice: RopeSlice, mut pos: usize, long: bool, count:
                 pos += 1;
             }
         }
-        // Skip whitespace/newlines
-        while pos < len {
-            let cat = categorize_char(slice.char(pos));
-            if cat == CharCategory::Whitespace || cat == CharCategory::Eol {
-                pos += 1;
-            } else {
-                break;
-            }
+        // Skip whitespace/newlines, but stop at an empty line
+        if start_cat == CharCategory::Eol {
+            pos += 1;
+        }
+        while pos < len && is_blank(slice.char(pos)) && !is_empty_line_at(slice, pos) {
+            pos += 1;
         }
     }
-    pos.min(len.saturating_sub(1))
+    pos.min(last)
 }
 
 /// Variant of `w` used by Vim operators like `dw`/`cw` (does not cross newline into next line's indent unnecessarily,
@@ -261,18 +257,19 @@ pub fn move_next_word_start_operator(
     if len == 0 || pos >= len {
         return len;
     }
-    let start_line = slice.char_to_line(pos.min(len - 1));
     for step in 0..count {
         if pos >= len {
-            return len;
+            break;
         }
-        let c = slice.char(pos);
-        let start_cat = categorize_char(c);
+        let is_last_step = step + 1 == count;
+        let start_line = slice.char_to_line(pos);
+        let start_cat = categorize_char(slice.char(pos));
         if start_cat == CharCategory::Eol {
             pos += 1;
-            continue;
-        }
-        if start_cat != CharCategory::Whitespace {
+            if is_last_step {
+                break;
+            }
+        } else if start_cat != CharCategory::Whitespace {
             while pos < len {
                 let cat = categorize_char(slice.char(pos));
                 let same = if long {
@@ -286,22 +283,20 @@ pub fn move_next_word_start_operator(
                 pos += 1;
             }
         }
-        while pos < len {
-            let cat = categorize_char(slice.char(pos));
-            if cat == CharCategory::Whitespace {
-                pos += 1;
-            } else if cat == CharCategory::Eol {
-                // On last step, stop before the newline so `dw` at end of line doesn't join lines!
-                if step + 1 == count && slice.char_to_line(pos.min(len - 1)) == start_line {
-                    break;
-                }
-                pos += 1;
-            } else {
+        while pos < len && is_blank(slice.char(pos)) && !is_empty_line_at(slice, pos) {
+            // On last step, stop before the newline so `dw` at end of line doesn't join lines!
+            let at_line_end = categorize_char(slice.char(pos)) == CharCategory::Eol;
+            if at_line_end && is_last_step && slice.char_to_line(pos) == start_line {
                 break;
             }
+            pos += 1;
         }
     }
-    pos.min(len)
+    if pos >= len {
+        // Leave the line break at the end of the text alone.
+        return line_end_exclusive(slice, effective_line_count(slice) - 1);
+    }
+    pos
 }
 
 /// Vim `b` / `B`: move to start of previous word / WORD.
@@ -316,14 +311,9 @@ pub fn move_prev_word_start(slice: RopeSlice, mut pos: usize, long: bool, count:
             return 0;
         }
         pos -= 1;
-        // Skip whitespace backwards
-        while pos > 0 {
-            let cat = categorize_char(slice.char(pos));
-            if cat == CharCategory::Whitespace || cat == CharCategory::Eol {
-                pos -= 1;
-            } else {
-                break;
-            }
+        // Skip whitespace backwards, but stop at an empty line
+        while pos > 0 && is_blank(slice.char(pos)) && !is_empty_line_at(slice, pos) {
+            pos -= 1;
         }
         let target_cat = categorize_char(slice.char(pos));
         if target_cat == CharCategory::Whitespace || target_cat == CharCategory::Eol {
@@ -342,6 +332,19 @@ pub fn move_prev_word_start(slice: RopeSlice, mut pos: usize, long: bool, count:
                 break;
             }
         }
+    }
+    pos
+}
+
+/// Last character of the word / WORD at `pos`.
+pub fn word_end_at(slice: RopeSlice, mut pos: usize, long: bool) -> usize {
+    let len = slice.len_chars();
+    let class = |pos: usize| match categorize_char(slice.char(pos)) {
+        CharCategory::Punctuation if long => CharCategory::Word,
+        cat => cat,
+    };
+    while pos + 1 < len && class(pos + 1) == class(pos) {
+        pos += 1;
     }
     pos
 }
@@ -415,13 +418,11 @@ pub fn move_prev_word_end(slice: RopeSlice, mut pos: usize, long: bool, count: u
                 }
             }
         }
-        while pos > 0 {
-            let cat = categorize_char(slice.char(pos));
-            if cat == CharCategory::Whitespace || cat == CharCategory::Eol {
-                pos -= 1;
-            } else {
-                break;
-            }
+        if start_cat == CharCategory::Eol {
+            pos -= 1;
+        }
+        while pos > 0 && is_blank(slice.char(pos)) && !is_empty_line_at(slice, pos) {
+            pos -= 1;
         }
     }
     pos
@@ -567,17 +568,18 @@ pub fn move_paragraph(slice: RopeSlice, pos: usize, dir: Direction, count: usize
                 }
             }
             Direction::Backward => {
-                if line > 0 {
-                    line -= 1;
-                }
                 while line > 0 && is_blank(line) {
                     line -= 1;
                 }
-                while line > 0 && !is_blank(line - 1) {
+                while line > 0 && !is_blank(line) {
                     line -= 1;
                 }
             }
         }
+    }
+    if dir == Direction::Forward && !is_blank(line) {
+        // There is no blank line left: go to the end of the text.
+        return line_last_char_idx(slice, line);
     }
     slice.line_to_char(line)
 }

@@ -3,7 +3,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
 use ratatui::Frame;
-use velix_core::{DiskStatus, movement, search, DiagnosticSeverity, Document, HighlightSpan};
+use velix_core::{DiskStatus, movement, search, DiagnosticSeverity, Document, HighlightSpan, Range, Selection};
 use velix_vim::Mode;
 
 use crate::app::{App, SplitAxis};
@@ -81,7 +81,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 
     let mut active_cursor_pos: Option<(u16, u16)> = None;
     for (idx, &rect) in pane_areas.iter().enumerate() {
-        app.panes[idx].last_height = rect.height as usize;
+        // Panes have a border if there is more than one.
+        let borders = if pane_count > 1 { 2 } else { 0 };
+        app.panes[idx].last_height = rect.height.saturating_sub(borders) as usize;
         app.ensure_cursor_visible(idx);
         if let Some(pos) = render_pane(frame, app, idx, rect) {
             active_cursor_pos = Some(pos);
@@ -261,21 +263,6 @@ fn render_explorer(frame: &mut Frame, app: &App, area: Rect) {
     );
 }
 
-fn primary_cursor_pos_and_line(doc: &Document, mode: Mode) -> (usize, usize) {
-    let len = doc.text.len_chars();
-    let pos = if matches!(mode, Mode::Insert | Mode::Replace) {
-        doc.selection.primary().head.min(len)
-    } else {
-        doc.selection.primary().cursor(doc.text.slice(..))
-    };
-    let line = if len == 0 {
-        0
-    } else {
-        doc.text.char_to_line(pos)
-    };
-    (pos, line)
-}
-
 fn render_pane(frame: &mut Frame, app: &App, pane_idx: usize, area: Rect) -> Option<(u16, u16)> {
     let pane = &app.panes[pane_idx];
     let is_active = pane_idx == app.active_pane && !(app.explorer_open && app.explorer_focused);
@@ -317,25 +304,14 @@ fn render_pane(frame: &mut Frame, app: &App, pane_idx: usize, area: Rect) -> Opt
 
     let slice = doc.text.slice(..);
     let len = doc.text.len_chars();
-    let (_, primary_line) = primary_cursor_pos_and_line(doc, app.vim.mode);
-    let max_cursor_line = doc
-        .selection
-        .ranges()
-        .iter()
-        .map(|r| {
-            let cur = if matches!(app.vim.mode, Mode::Insert | Mode::Replace) {
-                r.head.min(len)
-            } else {
-                r.cursor(slice)
-            };
-            if len == 0 {
-                0
-            } else {
-                doc.text.char_to_line(cur)
-            }
-        })
-        .max()
-        .unwrap_or(primary_line);
+    let cursors = app.vim.cursors(doc);
+    // While text is typed a cursor can be after the last character.
+    let cursor_line = |r: &Range| {
+        let typing = matches!(app.vim.mode, Mode::Insert | Mode::Replace);
+        doc.text.char_to_line(if typing { r.head.min(len) } else { r.cursor(slice) })
+    };
+    let primary_line = cursor_line(&cursors.primary());
+    let max_cursor_line = cursors.iter().map(cursor_line).max().unwrap_or(primary_line);
 
     let total_lines = movement::effective_line_count(slice)
         .max(max_cursor_line + 1)
@@ -458,7 +434,7 @@ fn render_pane(frame: &mut Frame, app: &App, pane_idx: usize, area: Rect) -> Opt
 
             // Check cursor/selection membership across ALL Helix cursors!
             let (is_primary_cur, is_secondary_cur, is_selected) =
-                classify_char_selection(doc, char_idx, is_eol_cell, app.vim.mode);
+                classify_char_selection(doc, slice, &cursors, char_idx, is_eol_cell, app.vim.mode);
 
             if is_eol_cell && !is_primary_cur && !is_secondary_cur && !is_selected {
                 break;
@@ -563,28 +539,31 @@ fn render_pane(frame: &mut Frame, app: &App, pane_idx: usize, area: Rect) -> Opt
 
 fn classify_char_selection(
     doc: &Document,
+    slice: ropey::RopeSlice,
+    cursors: &Selection,
     char_idx: usize,
     is_eol_cell: bool,
     mode: Mode,
 ) -> (bool, bool, bool) {
-    let slice = doc.text.slice(..);
     let mut is_primary_cur = false;
     let mut is_secondary_cur = false;
     let mut is_selected = false;
 
-    for (idx, r) in doc.selection.ranges().iter().enumerate() {
+    for (idx, r) in cursors.iter().enumerate() {
         let cur = if mode == Mode::Insert || mode == Mode::Replace {
             r.head.min(slice.len_chars())
         } else {
             r.cursor(slice)
         };
         if char_idx == cur {
-            if idx == doc.selection.primary_index() {
+            if idx == cursors.primary_index() {
                 is_primary_cur = true;
             } else {
                 is_secondary_cur = true;
             }
         }
+    }
+    for r in doc.selection.iter() {
         if !r.is_empty() && !is_eol_cell && char_idx >= r.from() && char_idx < r.to() {
             is_selected = true;
         }
@@ -696,7 +675,8 @@ fn render_statusline(frame: &mut Frame, app: &App, area: Rect) {
 
     let doc = app.active_doc();
     let slice = doc.text.slice(..);
-    let (pos, line) = primary_cursor_pos_and_line(doc, app.vim.mode);
+    let pos = app.vim.cursor(doc);
+    let line = doc.text.char_to_line(pos);
     let total_lines = movement::effective_line_count(slice).max(line + 1).max(1);
     let col = pos.saturating_sub(doc.text.line_to_char(line));
     let pct = ((line + 1) * 100) / total_lines;
@@ -917,7 +897,7 @@ fn render_which_key(
     hints: &[(&str, &str)],
 ) {
     let height = (hints.len() as u16 + 2).min(editor_area.height);
-    let width = 46u16.min(editor_area.width);
+    let width = 50u16.min(editor_area.width);
     let rect = Rect {
         x: editor_area.x + editor_area.width.saturating_sub(width + 1),
         y: editor_area.y + editor_area.height.saturating_sub(height + 1),
@@ -951,7 +931,9 @@ fn render_which_key(
 
 fn render_hover_popup(frame: &mut Frame, app: &App, area: Rect, text: &str) {
     let w = (area.width * 60 / 100).max(30).min(area.width);
-    let h = (text.lines().count() as u16 + 3).clamp(5, area.height / 2);
+    let h = (text.lines().count() as u16 + 3).min(area.height / 2)
+        .max(5)
+        .min(area.height.saturating_sub(1));
     let rect = Rect {
         x: area.x + (area.width.saturating_sub(w)) / 2,
         y: area.y + 1,

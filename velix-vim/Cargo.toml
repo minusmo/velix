@@ -7,3 +7,4 @@ edition.workspace = true
 velix-core.workspace = true
 smallvec.workspace = true
 regex.workspace = true
+ropey.workspace = true

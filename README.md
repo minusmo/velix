@@ -75,6 +75,9 @@ command = "zls"
 # 테스트 실행
 cargo test --workspace
 
+# 유저 액션 통합 테스트만 실행 (액션 목록: velix-term/tests/actions/catalog.rs)
+cargo test -p velix-term --test actions
+
 # 릴리즈 빌드 및 실행
 cargo run --release -- [파일경로...]
 ```
