@@ -83,7 +83,7 @@ fn does_the_same(claim: String, keys: &str, before: &str, start: fn() -> Editor,
         let what = format!("{before}{select}{keys} in {context}");
         assert!(outline(&ed) == outline(&normal), "{what}:\n{}\n{}", outline(&ed), outline(&normal));
         assert_eq!(ed.mode(), mode, "{what}");
-        assert_eq!(ed.state(), selected(mode, &from, &to), "{what}");
+        assert_eq!(ed.state(), selected(mode, &from, &to, false), "{what}");
 
         // Whatever popped up is closed first, and the selection is still there.
         let popped_up = ed.app.picker.is_some()
@@ -95,7 +95,7 @@ fn does_the_same(claim: String, keys: &str, before: &str, start: fn() -> Editor,
             normal.press("<Esc>");
             assert!(outline(&ed) == outline(&normal), "{what}<Esc>:\n{}", ed.screen());
             assert_eq!(ed.mode(), mode, "{what}<Esc>");
-            assert_eq!(ed.state(), selected(mode, &from, &to), "{what}<Esc>");
+            assert_eq!(ed.state(), selected(mode, &from, &to, false), "{what}<Esc>");
         }
         ed.press("<Esc>");
         assert_eq!(ed.mode(), Mode::Normal);

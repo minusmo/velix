@@ -120,6 +120,33 @@ pub mod blocks {
         p_replaces_every_line_of_the_block ["visual-block:p"] "|xy\nabc\nabc\n", "yiwj<C-v>jlp" => "xy\nx|yc\nx|yc\n";
         big_p_replaces_every_line_of_the_block ["visual-block:P"] "|xy\nabc\nabc\n", "yiwj<C-v>jlP" => "xy\nx|yc\nx|yc\n";
         a_register_is_used_with_a_block ["visual-block:\"{reg}"] "|x\nab\nab\n", "\"ayiwj<C-v>j\"ap" => "x\n|xb\n|xb\n";
+
+        d_skips_lines_shorter_than_the_block ["visual-block:d"] "ab|cdef\n\na\nab\nabc\nghijkl\n", "<C-v>5jld" => "ab|ef\n\na\nab\na|b\ngh|kl\n";
+        x_skips_lines_shorter_than_the_block ["visual-block:x"] "ab|cdef\n\na\nab\nabc\nghijkl\n", "<C-v>5jlx" => "ab|ef\n\na\nab\na|b\ngh|kl\n";
+        big_u_skips_lines_shorter_than_the_block ["visual-block:U"] "ab|cdef\n\na\nab\nabc\nghijkl\n", "<C-v>5jlU" => "ab|CDef\n\na\nab\nab|C\ngh|IJkl\n";
+        y_skips_lines_shorter_than_the_block ["visual-block:y", "normal:P"] "ab|cdef\n\na\nab\nabc\nghijkl\n", "<C-v>5jlyP" => "abc|dcdef\n\na\nab\nab|cc\nghi|jijkl\n";
+        escape_leaves_no_cursor_on_shorter_lines ["visual-block:<Esc>"] "ab|cdef\n\na\nab\nabc\nghijkl\n", "<C-v>5jl<Esc>" => "abc|def\n\na\nab\nab|c\nghi|jkl\n";
+        c_skips_lines_that_end_before_the_block ["visual-block:c"] "ab|cdef\n\na\nab\nabc\nghijkl\n", "<C-v>5jlcX<Esc>" => "ab|Xef\n\na\nab|X\nab|X\ngh|Xkl\n";
+        big_i_skips_lines_that_end_before_the_block ["visual-block:I"] "ab|cdef\n\na\nab\nabc\nghijkl\n", "<C-v>5jlIX<Esc>" => "ab|Xcdef\n\na\nab|X\nab|Xc\ngh|Xijkl\n";
+        big_i_inserts_on_empty_lines_in_the_first_column ["visual-block:I"] "|ab\n\nc\n", "<C-v>jjIX<Esc>" => "|Xab\n|X\n|Xc\n";
+        big_a_fills_shorter_lines_with_spaces ["visual-block:A"] "ab|cdef\n\na\nab\nabc\nghijkl\n", "<C-v>5jlAX<Esc>" => "abcd|Xef\n    |X\na   |X\nab  |X\nabc |X\nghij|Xkl\n";
+        big_a_fills_empty_lines_with_spaces ["visual-block:A"] "|\n\n", "<C-v>jAX<Esc>" => " |X\n |X\n";
+        big_a_without_text_fills_nothing ["visual-block:A", "insert:<Esc>"] "ab|cd\na\n\nabcd\n", "<C-v>3jA<Esc>" => "ab|cd\n|a\n|\nab|cd\n";
+        p_skips_lines_that_end_before_the_block ["visual-block:p"] "|XY\nabcdef\n\na\nab\nabc\nghijkl\n", "yiwj2l<C-v>5jlp" => "XY\nabX|Yef\n\na\nabX|Y\nabX|Y\nghX|Ykl\n";
+
+        dollar_selects_up_to_the_end_of_every_line ["visual-block:$", "visual-block:d"] "ab|cdef\na\nabc\n", "<C-v>jj$d" => "a|b\na\na|b\n";
+        dollar_goes_on_to_the_line_ends_with_j ["visual-block:$", "visual-block:j"] "ab|cd\nabcdef\nabc\n", "<C-v>$jjd" => "a|b\na|b\na|b\n";
+        dollar_before_the_block_selects_to_the_line_ends ["normal:$", "visual-block:j"] "|ab\nabcd\na\nabc\n", "$<C-v>3jd" => "|a\n|a\na\n|a\n";
+        dollar_on_a_shorter_line_moves_the_left_edge ["visual-block:$", "visual-block:d"] "abc|def\na\n", "<C-v>j$d" => "|a\na\n";
+        d_skips_the_shorter_line_that_the_cursor_is_on ["visual-block:j", "visual-block:d"] "abc|def\nab\nabcdef\n", "<C-v>jd" => "ab|ef\nab\nabcdef\n";
+        d_goes_up_to_the_shorter_line_that_the_cursor_is_on ["visual-block:l", "visual-block:d"] "a|bcdef\nab\n", "<C-v>lljd" => "a|def\n|a\n";
+        escape_on_a_shorter_line_leaves_the_cursor_there ["visual-block:<Esc>"] "abc|def\nab\n", "<C-v>j<Esc>" => "ab|cdef\na|b\n";
+        o_keeps_a_block_with_a_corner_on_a_shorter_line ["visual-block:o", "visual-block:d"] "abc|def\nab\nabcdef\n", "<C-v>jod" => "ab|ef\nab\nabcdef\n";
+        o_goes_back_to_the_column_of_the_corner ["visual-block:o", "visual-block:U"] "|d\nabc\n", "<C-v>jlkoU" => "|D\nabc\n";
+        gv_selects_a_block_with_a_corner_on_a_shorter_line ["normal:gv", "visual-block:d"] "abc|def\nab\n", "<C-v>j<Esc>gggvd" => "ab|ef\nab\n";
+        gv_selects_up_to_the_line_ends_again ["normal:gv", "visual-block:d"] "ab|cdef\nabc\n", "<C-v>j$<Esc>gggvd" => "a|b\na|b\n";
+        h_after_dollar_ends_the_block_at_the_cursor ["visual-block:$", "visual-block:h"] "ab|cdef\na\nabc\n", "<C-v>jj$hAX<Esc>" => "abc|Xdef\na  |X\nabc|X\n";
+        big_a_after_dollar_appends_to_every_line ["visual-block:$", "visual-block:A"] "ab|cdef\n\na\nabc\n", "<C-v>3j$AX<Esc>" => "abcdef|X\n|X\na|X\nabc|X\n";
     }
 }
 
@@ -155,8 +182,9 @@ fn object_claims(context: &str) -> Vec<String> {
         .collect()
 }
 
-/// `text` with everything from the cursor of `before` to that of `after` selected.
-pub fn selected(mode: Mode, before: &str, after: &str) -> String {
+/// `text` with everything from the cursor of `before` to that of `after` selected. After `$` a
+/// block goes on `to_line_ends`.
+pub fn selected(mode: Mode, before: &str, after: &str, to_line_ends: bool) -> String {
     let anchor = before.chars().position(|c| c == '|').unwrap();
     let head = after.chars().position(|c| c == '|').unwrap();
     let text: Vec<char> = before.chars().filter(|c| *c != '|').collect();
@@ -164,8 +192,9 @@ pub fn selected(mode: Mode, before: &str, after: &str) -> String {
     let line_end = |pos: usize| text[pos..].iter().position(|c| *c == '\n').map_or(text.len(), |p| pos + p);
     let (lo, hi) = (anchor.min(head), anchor.max(head));
     let column = |pos: usize| pos - line_start(pos);
+    let head_column = if to_line_ends { column(line_end(head)) } else { column(head) };
     let backward = match mode {
-        Mode::VisualBlock => column(head) < column(anchor),
+        Mode::VisualBlock => head_column < column(anchor) && !to_line_ends,
         _ => head < anchor,
     };
     let mut ranges = Vec::new();
@@ -173,12 +202,15 @@ pub fn selected(mode: Mode, before: &str, after: &str) -> String {
         Mode::Visual => ranges.push((lo, (hi + 1).min(text.len()))),
         Mode::VisualLine => ranges.push((line_start(lo), (line_end(hi) + 1).min(text.len()))),
         _ => {
-            let (left, right) = (column(anchor).min(column(head)), column(anchor).max(column(head)));
+            let (left, right) = (column(anchor).min(head_column), column(anchor).max(head_column));
             let mut start = line_start(lo);
             while start <= hi {
                 let end = line_end(start);
-                let last = end.max(start + 1) - 1;
-                ranges.push(((start + left).min(last), (start + right + 1).min(end)));
+                // Shorter lines are not in the block.
+                if start + left <= end {
+                    let to = if to_line_ends { end } else { (start + right + 1).min(end) };
+                    ranges.push((start + left, to));
+                }
                 start = end + 1;
             }
         }
@@ -219,7 +251,11 @@ fn every_motion_extends_the_selection() {
                 ed.press(start);
                 ed.press(keys);
                 assert_eq!(ed.mode(), mode);
-                assert_eq!(ed.state(), selected(mode, before, after), "{start}{keys} on {before:?}");
+                let to_line_ends = keys
+                    .rsplit_once('$')
+                    .is_some_and(|(_, rest)| rest.chars().all(|c| "jk".contains(c)));
+                let expected = selected(mode, before, after, to_line_ends);
+                assert_eq!(ed.state(), expected, "{start}{keys} on {before:?}");
             }
         });
     }
@@ -284,5 +320,18 @@ fn an_unsupported_operator_ends_the_selection_and_says_so() {
                 assert_eq!((ed.state(), ed.mode()), (after.into(), Mode::Normal), "after {keys}");
             });
         }
+    }
+}
+
+crate::scenarios! {
+    ["visual-block:A", "normal:u"]
+    fn what_a_block_append_fills_in_is_undone_with_the_text() {
+        let mut ed = Editor::new("|xabcd\na\nabcd\n");
+        ed.press("xll<C-v>jjAX<Esc>");
+        assert_eq!(ed.text(), "abcXd\na  X\nabcXd\n");
+        ed.press("u");
+        assert_eq!(ed.text(), "abcd\na\nabcd\n");
+        ed.press("<Esc>0ll<C-v>jjA<Esc>u");
+        assert_eq!(ed.text(), "xabcd\na\nabcd\n", "nothing was typed, so there is nothing else to undo");
     }
 }

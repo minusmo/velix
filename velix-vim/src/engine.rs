@@ -238,6 +238,15 @@ impl Pending {
     }
 }
 
+/// What `gv` selects.
+#[derive(Debug, Clone)]
+struct LastVisual {
+    mode: Mode,
+    ends: Selection,
+    /// The column that the cursor of a block aimed for.
+    goal_col: Option<usize>,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct LastFind {
     ch: char,
@@ -298,6 +307,9 @@ pub struct VimEngine {
     /// the anchor to the cursor, which whole lines and rows of a block do not tell. Out of
     /// date if `doc.selection` is no longer the second selection.
     visual_shape: Option<(Selection, Selection)>,
+    /// The version of the document that `A` on a block filled shorter lines up in, until
+    /// something else changes.
+    block_filled: Option<i32>,
     /// Mode to go back to when a search or regex prompt closes.
     prompt_return: Mode,
     /// Keys typed so far for the Normal-mode command in progress (counts, registers,
@@ -309,7 +321,7 @@ pub struct VimEngine {
     last_repeat: Vec<KeyEvent>,
     replaying_repeat: bool,
     /// Last visual selection for `gv`
-    last_visual: Option<(Mode, Selection)>,
+    last_visual: Option<LastVisual>,
     /// Register and keys of the macro being recorded.
     recording_macro: Option<(char, Vec<KeyEvent>)>,
     /// The key being handled comes from a macro.
@@ -338,6 +350,7 @@ impl VimEngine {
             last_find: None,
             goal_cols: (0, Vec::new()),
             visual_shape: None,
+            block_filled: None,
             prompt_return: Mode::Normal,
             command_keys: Vec::new(),
             recording_repeat: Vec::new(),
@@ -371,13 +384,83 @@ impl VimEngine {
             }
             Mode::VisualBlock => {
                 let ends = ends.into_single();
-                let rows = block_rows(slice, ends.primary());
+                let rows = self.block(doc, ends.primary()).rows(slice);
                 (ends, rows)
             }
             _ => (ends.clone(), ends),
         };
         doc.selection = shown.clone();
         self.visual_shape = Some((ends, shown));
+    }
+
+    /// Keep the current selection for `gv`.
+    fn remember_visual(&mut self, doc: &Document) {
+        let ends = self.visual_ends(doc);
+        let cursor = ends.primary().cursor(doc.text.slice(..));
+        let goal_col = (self.mode == Mode::VisualBlock).then(|| self.goal_col(doc, cursor));
+        self.last_visual = Some(LastVisual { mode: self.mode, ends, goal_col });
+    }
+
+    /// The block with opposite corners at both ends of `r`. After `$` it goes on to the end of
+    /// every line.
+    fn block(&self, doc: &Document, r: Range) -> Block {
+        let slice = doc.text.slice(..);
+        let last_pos = slice.len_chars().saturating_sub(1);
+        let line_and_col = |pos: usize| {
+            let line = slice.char_to_line(pos.min(last_pos));
+            (line, pos.saturating_sub(slice.line_to_char(line)))
+        };
+        let (anchor_line, anchor_col) = line_and_col(anchor_char(r));
+        let cursor = r.cursor(slice);
+        let (cursor_line, _) = line_and_col(cursor);
+        // A line that is too short for `j` and `k` to keep their column ends before the cursor.
+        let goal_col = self.goal_col(doc, cursor);
+        let cursor_col = goal_col.min(movement::line_len_no_newline(slice, cursor_line));
+        let to_line_ends = goal_col == usize::MAX;
+        Block {
+            anchor_line,
+            cursor_line,
+            cursor_col,
+            left: anchor_col.min(cursor_col),
+            end: (!to_line_ends).then_some(anchor_col.max(cursor_col) + 1),
+            backward: !to_line_ends && cursor_col < anchor_col,
+        }
+    }
+
+    /// Put a cursor after the block on each of its lines, filling shorter ones with spaces.
+    fn append_to_block(&mut self, doc: &mut Document) {
+        let shape = self.visual_shape.take().filter(|(_, shown)| *shown == doc.selection);
+        self.mode = Mode::Insert;
+        self.forget_repeat();
+        doc.begin_undo_group();
+        let Some((ends, _)) = shape else {
+            doc.selection = doc.selection.clone().transform(|r| Range::point(r.to()));
+            return;
+        };
+
+        let block = self.block(doc, ends.primary());
+        let slice = doc.text.slice(..);
+        let mut fill = Vec::new();
+        let cursors = block
+            .lines()
+            .map(|line| {
+                let len = movement::line_len_no_newline(slice, line);
+                let end = block.end.unwrap_or(len);
+                let pos = slice.line_to_char(line) + end.min(len);
+                if end > len {
+                    fill.push((pos, pos, Some(" ".repeat(end - len))));
+                }
+                Range::point(pos)
+            })
+            .collect();
+        doc.selection = Selection::new(cursors, block.cursor_line - block.lines().start());
+        if !fill.is_empty() {
+            let tx = Transaction::change(&doc.text, fill);
+            let filled = |r: Range| Range::point(tx.changes.map_pos(r.head, Assoc::After));
+            let cursors = doc.selection.clone().transform(filled);
+            doc.commit(tx.with_selection(cursors));
+            self.block_filled = Some(doc.version);
+        }
     }
 
     /// `v`, `V` and `<C-v>`: start selecting, change the kind of selection, or end it.
@@ -407,11 +490,13 @@ impl VimEngine {
         }
         let ends = self.visual_ends(doc);
         let cursors = if self.mode == Mode::VisualBlock {
-            doc.selection.clone()
+            let rows = rows_with_text(doc);
+            let primary = doc.selection.primary();
+            if rows.iter().any(|r| *r == primary) { rows } else { rows.push(primary) }
         } else {
             ends.clone()
         };
-        self.last_visual = Some((self.mode, ends));
+        self.remember_visual(doc);
         self.mode = Mode::Normal;
         self.visual_shape = None;
         let slice = doc.text.slice(..);
@@ -774,6 +859,10 @@ impl VimEngine {
         match (key.code, key.ctrl, key.alt) {
             (KeyCode::Esc, _, _) | (KeyCode::Char('c'), true, false) => {
                 doc.end_undo_group();
+                if self.block_filled.take() == Some(doc.version) {
+                    // Nothing was typed after the spaces.
+                    doc.undo();
+                }
                 self.mode = Mode::Normal;
                 // Vim convention: leaving insert mode steps cursor 1 char left on same line if not at line start
                 let slice = doc.text.slice(..);
@@ -1527,12 +1616,7 @@ impl VimEngine {
                     return;
                 }
                 'A' if self.mode == Mode::VisualBlock => {
-                    // Append at end of every block cursor!
-                    self.mode = Mode::Insert;
-                    self.visual_shape = None;
-                    doc.selection = doc.selection.clone().transform(|r| Range::point(r.to()));
-                    self.forget_repeat();
-                    doc.begin_undo_group();
+                    self.append_to_block(doc);
                     return;
                 }
                 's' => {
@@ -1547,7 +1631,16 @@ impl VimEngine {
                 }
                 'o' => {
                     // Flip anchor/head of selection
-                    let ends = self.visual_ends(doc).transform(|r| r.flip());
+                    let slice = doc.text.slice(..);
+                    let ends = self.visual_ends(doc);
+                    let ends = if self.mode == Mode::VisualBlock {
+                        let block = self.block(doc, ends.primary());
+                        let corner = slice.line_to_char(block.cursor_line) + block.cursor_col;
+                        self.goal_cols.1.clear();
+                        ends.transform(|r| inclusive_range(slice, corner, anchor_char(r)))
+                    } else {
+                        ends.transform(|r| r.flip())
+                    };
                     self.select_visual(doc, ends);
                     return;
                 }
@@ -1992,9 +2085,14 @@ impl VimEngine {
                 }
                 'v' => {
                     self.pending.clear();
-                    if let Some((m, sel)) = self.last_visual.clone() {
-                        self.mode = m;
-                        self.select_visual(doc, sel.clamp(doc.text.len_chars()));
+                    if let Some(last) = self.last_visual.clone() {
+                        self.mode = last.mode;
+                        let ends = last.ends.clamp(doc.text.len_chars());
+                        if let Some(col) = last.goal_col {
+                            let cursor = ends.primary().cursor(doc.text.slice(..));
+                            self.goal_cols = (doc.version, vec![(cursor, col)]);
+                        }
+                        self.select_visual(doc, ends);
                     }
                 }
                 'u' => self.start_operator(doc, Operator::Lowercase, effects),
@@ -2618,20 +2716,18 @@ impl VimEngine {
         if !matches!(op, Operator::Yank | Operator::Unsupported(_)) {
             self.forget_repeat();
         }
-        self.last_visual = Some((self.mode, self.visual_ends(doc)));
-        let mut ranges: Vec<(usize, usize)> =
-            doc.selection.iter().map(|r| (r.from(), r.to())).collect();
-        if self.mode == Mode::VisualBlock && matches!(op, Operator::Replace(_)) {
-            // The last character of a line that ends before the block is selected, too.
-            let slice = doc.text.slice(..);
-            let column = |pos: usize| pos - slice.line_to_char(slice.char_to_line(pos));
-            let left = ranges.iter().map(|&(from, _)| column(from)).max();
-            ranges.retain(|&(from, _)| Some(column(from)) == left);
+        self.remember_visual(doc);
+        if self.mode == Mode::VisualBlock && op != Operator::Change {
+            doc.selection = rows_with_text(doc);
         }
+        let ranges: Vec<(usize, usize)> =
+            doc.selection.iter().map(|r| (r.from(), r.to())).collect();
         self.mode = Mode::Normal;
         self.visual_shape = None;
         self.pending.clear();
-        let cursors = starts_of(&ranges);
+        let slice = doc.text.slice(..);
+        let cursors = starts_of(&ranges)
+            .transform(|r| Range::point(movement::clamp_normal_pos(slice, r.head)));
         if let Operator::Unsupported(_) = op {
             doc.selection = cursors.clone();
         }
@@ -2928,7 +3024,7 @@ impl VimEngine {
 
         if visual {
             self.forget_repeat();
-            self.last_visual = Some((self.mode, self.visual_ends(doc)));
+            self.remember_visual(doc);
             if self.mode == Mode::VisualBlock {
                 // A block has one range per line, but its lines are joined together.
                 let ranges = doc.selection.ranges();
@@ -2948,8 +3044,8 @@ impl VimEngine {
             return;
         };
         if visual {
-            if let Some((_, selection)) = &mut self.last_visual {
-                *selection = selection.map(&tx.changes);
+            if let Some(last) = &mut self.last_visual {
+                last.ends = last.ends.map(&tx.changes);
             }
         } else {
             self.begin_repeat_recording();
@@ -3326,33 +3422,56 @@ fn whole_lines(slice: RopeSlice, selection: &Selection) -> Selection {
     })
 }
 
-/// The rows of the block with opposite corners at both ends of `r`. The primary one is the
-/// one with the cursor.
-fn block_rows(slice: RopeSlice, r: Range) -> Selection {
-    let last_pos = slice.len_chars().saturating_sub(1);
-    let line_and_col = |pos: usize| {
-        let line = slice.char_to_line(pos.min(last_pos));
-        (line, pos.saturating_sub(slice.line_to_char(line)))
-    };
-    let (anchor_line, anchor_col) = line_and_col(anchor_char(r));
-    let (cursor_line, cursor_col) = line_and_col(r.cursor(slice));
-    let (left, right) = (anchor_col.min(cursor_col), anchor_col.max(cursor_col));
-    let first = anchor_line.min(cursor_line);
+/// What `<C-v>` selects.
+struct Block {
+    anchor_line: usize,
+    cursor_line: usize,
+    /// Past the end of the line if that is too short.
+    cursor_col: usize,
+    /// The first column.
+    left: usize,
+    /// The column after the last one. `None` goes on to the end of every line.
+    end: Option<usize>,
+    /// Whether the cursor is on the left.
+    backward: bool,
+}
 
-    let rows = (first..=anchor_line.max(cursor_line))
-        .map(|line| {
-            let start = slice.line_to_char(line);
+impl Block {
+    fn lines(&self) -> std::ops::RangeInclusive<usize> {
+        self.anchor_line.min(self.cursor_line)..=self.anchor_line.max(self.cursor_line)
+    }
+
+    /// The part of every line that is in the block. The primary one is on the cursor's line.
+    /// Lines that end before the block have none. It is empty where the line ends right before
+    /// the block: nothing is selected there, but text can be put there.
+    fn rows(&self, slice: RopeSlice) -> Selection {
+        let mut primary = 0;
+        let mut rows = SmallVec::new();
+        for line in self.lines() {
             let len = movement::line_len_no_newline(slice, line);
-            let from = start + left.min(len.saturating_sub(1));
-            let to = start + (right + 1).min(len);
-            if cursor_col < anchor_col {
-                Range::new(to, from)
-            } else {
-                Range::new(from, to)
+            if len < self.left {
+                continue;
             }
-        })
-        .collect();
-    Selection::new(rows, cursor_line - first)
+            if line == self.cursor_line {
+                primary = rows.len();
+            }
+            let start = slice.line_to_char(line);
+            let (from, to) = (start + self.left, start + self.end.map_or(len, |end| end.min(len)));
+            rows.push(if self.backward { Range::new(to, from) } else { Range::new(from, to) });
+        }
+        Selection::new(rows, primary)
+    }
+}
+
+/// The rows of the selected block without those that end right before it. Empty lines stay.
+fn rows_with_text(doc: &Document) -> Selection {
+    let slice = doc.text.slice(..);
+    let starts_line = |pos| slice.line_to_char(slice.char_to_line(pos)) == pos;
+    let has_text = |r: &Range| !r.is_empty() || starts_line(r.head);
+    let rows: SmallVec<[Range; 1]> = doc.selection.iter().copied().filter(has_text).collect();
+    let primary = doc.selection.primary();
+    let index = rows.iter().position(|r| *r == primary).unwrap_or(0);
+    Selection::new(rows, index)
 }
 
 /// Translate a Vim `:s` replacement (`&`, `\1`, `\n`, literal `$`) into the template syntax

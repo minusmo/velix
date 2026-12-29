@@ -44,7 +44,7 @@ fn claimed() -> BTreeSet<String> {
         terminal::SCENARIOS,
         update::SCENARIOS,
         view::SCENARIOS,
-        visual::CASES, visual::blocks::CASES,
+        visual::CASES, visual::SCENARIOS, visual::blocks::CASES,
         visual_common::SCENARIOS,
     ];
     let named = tables.into_iter().flatten().copied().flatten().map(|action| action.to_string());
