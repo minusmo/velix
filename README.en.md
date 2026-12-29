@@ -25,14 +25,14 @@
   - File picker, buffer picker, live global grep, AST symbol picker, and diagnostics picker, all with live preview, built on `nucleo-matcher` (Helix's fuzzy matcher) and `ignore`
   - Vertical/horizontal splits (`<C-w>v`, `<C-w>s`, `<C-w>h/j/k/l`, `<C-w>q`), Which-Key popup, inline diagnostic virtual text, and 5 true-color themes (`monochrome` by default, plus `catppuccin`, `tokyonight`, `gruvbox`, and `helix`)
 
-> **Beta (0.1.0-beta.3)** — not a stable release yet. We recommend using it on files under version control. For unsupported features, see [Known limitations in the CHANGELOG](CHANGELOG.md#알려진-제한) (in Korean).
+> **Beta (0.1.0-beta.4)** — not a stable release yet. We recommend using it on files under version control. For unsupported features, see [Known limitations in the CHANGELOG](CHANGELOG.md#알려진-제한) (in Korean).
 
 ## Installation
 
 **From source** (macOS / Linux — requires Rust and a C compiler)
 
 ```bash
-cargo install --locked --git https://github.com/minusmo/velix --tag v0.1.0-beta.3 velix-term
+cargo install --locked --git https://github.com/minusmo/velix --tag v0.1.0-beta.4 velix-term
 ```
 
 The first time you run `velix`, it creates a default config file at `~/.config/velix/config.toml` (or `$XDG_CONFIG_HOME/velix/config.toml`) if there isn't one. To create it without opening the editor, run `velix --init-config`.
