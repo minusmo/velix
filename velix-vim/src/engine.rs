@@ -79,6 +79,8 @@ pub enum Operator {
     Lowercase,
     Uppercase,
     ToggleCase,
+    /// `r{char}` on a selection.
+    Replace(char),
     /// An operator of Vim that Velix does not have yet, by its keys. It takes its motion or ends
     /// the selection, so that the keys after it do not do something else than in Vim.
     Unsupported(&'static str),
@@ -95,6 +97,7 @@ impl Operator {
             Operator::Lowercase => "gu",
             Operator::Uppercase => "gU",
             Operator::ToggleCase => "g~",
+            Operator::Replace(_) => "r",
             Operator::Unsupported(keys) => keys,
         }
     }
@@ -108,6 +111,7 @@ impl Operator {
             Operator::Indent => Some('>'),
             Operator::Dedent => Some('<'),
             Operator::Lowercase | Operator::Uppercase | Operator::ToggleCase => None,
+            Operator::Replace(_) => None,
             // `zff` goes on to a character, like `dff`.
             Operator::Unsupported("zf") => None,
             Operator::Unsupported(keys) => keys.chars().last(),
@@ -1562,7 +1566,7 @@ impl VimEngine {
                 }
                 // These edit from the cursor on in Normal mode, which would ignore the
                 // selection.
-                'A' | 'C' | 'D' | 'I' | 'O' | 'R' | 'X' | 'r' | '.' => {
+                'A' | 'C' | 'D' | 'I' | 'O' | 'R' | 'X' | '.' => {
                     self.pending.clear();
                     self.failed = true;
                     return;
@@ -2076,6 +2080,9 @@ impl VimEngine {
             PrefixKey::Find { dir, till } => {
                 self.last_find = Some(LastFind { ch: c, dir, till });
                 self.dispatch_motion(doc, MotionSpec::FindChar { ch: c, dir, till, repeat: false }, effects);
+            }
+            PrefixKey::ReplaceChar if self.mode.is_visual() => {
+                self.apply_operator_visual(doc, Operator::Replace(c), effects);
             }
             PrefixKey::ReplaceChar => {
                 let count = self.pending.effective_count();
@@ -2612,8 +2619,15 @@ impl VimEngine {
             self.forget_repeat();
         }
         self.last_visual = Some((self.mode, self.visual_ends(doc)));
-        let ranges: Vec<(usize, usize)> =
+        let mut ranges: Vec<(usize, usize)> =
             doc.selection.iter().map(|r| (r.from(), r.to())).collect();
+        if self.mode == Mode::VisualBlock && matches!(op, Operator::Replace(_)) {
+            // The last character of a line that ends before the block is selected, too.
+            let slice = doc.text.slice(..);
+            let column = |pos: usize| pos - slice.line_to_char(slice.char_to_line(pos));
+            let left = ranges.iter().map(|&(from, _)| column(from)).max();
+            ranges.retain(|&(from, _)| Some(column(from)) == left);
+        }
         self.mode = Mode::Normal;
         self.visual_shape = None;
         self.pending.clear();
@@ -2759,7 +2773,10 @@ impl VimEngine {
                     .clone()
                     .transform(|r| Range::point(movement::move_first_non_whitespace(slice, r.head)));
             }
-            Operator::Lowercase | Operator::Uppercase | Operator::ToggleCase => {
+            Operator::Lowercase
+            | Operator::Uppercase
+            | Operator::ToggleCase
+            | Operator::Replace(_) => {
                 let edits: Vec<_> = merge_overlapping(ranges)
                     .into_iter()
                     .map(|(a, b)| {
@@ -2776,6 +2793,10 @@ impl VimEngine {
                                         ch.to_lowercase().to_string()
                                     }
                                 })
+                                .collect(),
+                            Operator::Replace(new) => orig
+                                .chars()
+                                .map(|ch| if movement::is_line_break(ch) { ch } else { new })
                                 .collect(),
                             _ => orig,
                         };

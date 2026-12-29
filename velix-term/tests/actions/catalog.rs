@@ -65,7 +65,7 @@ const OPERATOR: &[&str] = &[
 
 const VISUAL: &[&str] = &[
     "d", "x", "c", "y", "Y", ">", "<lt>", "~", "u", "U", "gu", "gU", "g~", "p", "P",
-    "s", "S", "o", "<Paste>",
+    "r{char}", "s", "S", "o", "<Paste>",
     // Operators that only end the selection so far
     "=", "!", "gq", "gw", "gc", "g?", "zf",
 ];

@@ -70,6 +70,19 @@ crate::cases! {
     a_register_is_used_with_a_selection ["visual:\"{reg}"] "|ab cd", "ve\"aywve\"ap" => "ab a|b";
     a_register_is_used_with_lines ["visual-line:\"{reg}"] "|a\nb\n", "V\"ayjV\"ap" => "a\n|a\n";
 
+    r_replaces_the_selection ["visual:r{char}"] "a|bcd\n", "vlrd" => "a|ddd\n";
+    r_replaces_the_lines ["visual-line:r{char}"] "ab|cd\nef\ng\n", "Vjrx" => "|xxxx\nxx\ng\n";
+    r_keeps_the_line_breaks ["visual:r{char}"] "a|bcd\n\nefgh\n", "vjjrx" => "a|xxx\n\nxxgh\n";
+    r_replaces_an_upward_selection ["visual:r{char}"] "abcd\nefgh\n|ij\n", "vkrx" => "abcd\n|xxxx\nxj\n";
+    r_after_a_selected_line_end_keeps_it ["visual:r{char}"] "a|bcd\nef\n", "v$rx" => "a|xxx\nef\n";
+    r_on_an_empty_line_does_nothing ["visual:r{char}"] "|\nab\n", "vrx" => "|\nab\n";
+    r_ignores_a_count_with_a_selection ["visual:r{char}"] "|abcd\n", "vl3rx" => "|xxcd\n";
+    r_replaces_wide_characters ["visual:r{char}"] "|가나다\n", "vlrx" => "|xx다\n";
+    r_takes_a_wide_character ["visual:r{char}"] "a|bcd\n", "vlr가" => "a|가가d\n";
+    r_on_a_selection_is_one_undo_step ["visual:r{char}", "normal:u"] "a|bcd\nefgh\n", "vjrxu" => "a|bcd\nefgh\n";
+    gv_selects_the_replaced_text ["visual:r{char}", "normal:gv"] "a|bcd\n", "vlrxgv~" => "a|XXd\n";
+    r_on_a_selection_keeps_the_register ["visual:r{char}", "normal:p"] "|abcd\nefgh\n", "yiwjvlrxp" => "abcd\nxabc|dxgh\n";
+
     c_keeps_the_indentation_of_the_lines ["visual-line:c"] "    |b\n  c\nd\n", "Vjcx<Esc>" => "    |x\nd\n";
     d_on_an_empty_last_line_stays_in_the_text ["visual:d"] "ab\n|\n", "vdx" => "|a\n";
 
@@ -101,6 +114,9 @@ pub mod blocks {
         gu_lowercases_the_block ["visual-block:gu"] "A|BC\nABC\n", "<C-v>jgu" => "A|bC\nA|bC\n";
         big_gu_uppercases_the_block ["visual-block:gU"] "a|bc\nabc\n", "<C-v>jgU" => "a|Bc\na|Bc\n";
         g_tilde_toggles_the_block ["visual-block:g~"] "a|bC\nabC\n", "<C-v>jlg~" => "a|Bc\na|Bc\n";
+        r_replaces_the_block ["visual-block:r{char}"] "a|bcd\nefgh\n", "<C-v>jlrx" => "a|xxd\ne|xxh\n";
+        r_leaves_lines_that_the_block_does_not_reach ["visual-block:r{char}"] "a|bcd\ne\n\nijkl\n", "<C-v>jjjlrx" => "a|xxd\ne\n\ni|xxl\n";
+        r_replaces_what_a_short_line_has_of_the_block ["visual-block:r{char}"] "a|bcd\nef\nijkl\n", "<C-v>jjlrx" => "a|xxd\ne|x\ni|xxl\n";
         p_replaces_every_line_of_the_block ["visual-block:p"] "|xy\nabc\nabc\n", "yiwj<C-v>jlp" => "xy\nx|yc\nx|yc\n";
         big_p_replaces_every_line_of_the_block ["visual-block:P"] "|xy\nabc\nabc\n", "yiwj<C-v>jlP" => "xy\nx|yc\nx|yc\n";
         a_register_is_used_with_a_block ["visual-block:\"{reg}"] "|x\nab\nab\n", "\"ayiwj<C-v>j\"ap" => "x\n|xb\n|xb\n";
