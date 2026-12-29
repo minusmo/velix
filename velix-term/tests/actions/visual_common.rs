@@ -212,6 +212,20 @@ crate::scenarios! {
         assert_eq!(ed.cursor(), (2, 7));
     }
 
+    ["visual:l", "visual:j", "visual-line:l", "visual-line:j"]
+    fn the_cursor_can_be_on_the_line_break() {
+        for start in ["v", "V"] {
+            let mut ed = Editor::new("ab|cd\nef\nghijk\n");
+            ed.press(start);
+            for (keys, cursor) in [("ll", (1, 5)), ("l", (1, 5)), ("j", (2, 3)), ("j", (3, 5)), ("k", (2, 3)), ("h", (2, 2))] {
+                ed.press(keys);
+                assert_eq!(ed.cursor(), cursor, "{start} {keys}");
+            }
+            ed.press("k<Esc>");
+            assert_eq!(ed.cursor(), (1, 2));
+        }
+    }
+
     ["visual:G", "visual:zt"]
     fn an_empty_last_line_scrolls_like_in_normal_mode() {
         let text = format!("|{}\n", "x\n".repeat(100));

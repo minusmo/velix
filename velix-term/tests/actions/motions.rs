@@ -11,6 +11,7 @@ crate::cases! {
     j_moves_down ["normal:j"] "a|b\ncd\n", "j" => "ab\nc|d\n";
     down_arrow_moves_down ["normal:<Down>"] "a|b\ncd\n", "<Down>" => "ab\nc|d\n";
     j_remembers_the_column_across_short_lines ["normal:j"] "abc|d\nx\nabcd\n", "jj" => "abcd\nx\nabc|d\n";
+    h_on_an_empty_line_keeps_the_column ["normal:h", "normal:j"] "ab|cd\n\nabcd\n", "jhj" => "abcd\n\nab|cd\n";
     k_moves_up ["normal:k"] "ab\nc|d\n", "k" => "a|b\ncd\n";
     up_arrow_moves_up ["normal:<Up>"] "ab\nc|d\n", "<Up>" => "a|b\ncd\n";
     a_count_repeats_a_motion ["normal:{count}"] "|a\nb\nc\nd\n", "2j" => "a\nb\n|c\nd\n";

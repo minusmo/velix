@@ -1637,11 +1637,12 @@ impl VimEngine {
                     let ends = if self.mode == Mode::VisualBlock {
                         let block = self.block(doc, ends.primary());
                         let corner = slice.line_to_char(block.cursor_line) + block.cursor_col;
-                        self.goal_cols.1.clear();
                         ends.transform(|r| inclusive_range(corner, anchor_char(r)))
                     } else {
                         ends.transform(|r| r.flip())
                     };
+                    // `j` and `k` go on from the column that the cursor is in now.
+                    self.goal_cols.1.clear();
                     self.select_visual(doc, ends);
                     return;
                 }
@@ -2411,7 +2412,10 @@ impl VimEngine {
             let pos = r.cursor(slice);
             match motion {
                 MotionSpec::Down | MotionSpec::Up => Some((target, self.goal_col(doc, pos))),
-                MotionSpec::Right if target == pos => Some((target, self.goal_col(doc, pos))),
+                // A motion that found nowhere to go keeps the column.
+                MotionSpec::Left | MotionSpec::Right | MotionSpec::FindChar { .. } if target == pos => {
+                    Some((target, self.goal_col(doc, pos)))
+                }
                 MotionSpec::LineEnd => Some((target, usize::MAX)),
                 _ => None,
             }
@@ -2451,6 +2455,9 @@ impl VimEngine {
                 MotionSpec::Down | MotionSpec::Up => {
                     line_of(self.apply_single_motion(doc, pos, motion, count)) == line_of(pos)
                 }
+                MotionSpec::Right if self.mode.is_visual() => {
+                    self.apply_single_motion(doc, pos, motion, count) == pos
+                }
                 _ => {
                     let target = self.apply_single_motion(doc, pos, motion, count);
                     target == pos || movement::clamp_normal_pos(slice, target) == pos
@@ -2467,23 +2474,26 @@ impl VimEngine {
         count: usize,
     ) -> usize {
         let slice = doc.text.slice(..);
-        // After `$` the cursor is on the line break in the Visual modes.
+        // The cursor can be on the line break in the Visual modes.
         let visual = self.mode.is_visual();
         match motion {
             MotionSpec::Left => {
                 movement::move_horizontally(slice, pos, Direction::Backward, count, visual)
             }
             MotionSpec::Right => {
-                let line = slice.char_to_line(pos.min(slice.len_chars().saturating_sub(1)));
-                let at_end = visual && pos == movement::line_end_exclusive(slice, line);
-                movement::move_horizontally(slice, pos, Direction::Forward, count, at_end)
+                movement::move_horizontally(slice, pos, Direction::Forward, count, visual)
             }
             MotionSpec::Down | MotionSpec::Up => {
                 let down = matches!(motion, MotionSpec::Down);
                 let dir = if down { Direction::Forward } else { Direction::Backward };
                 let col = self.goal_col(doc, pos);
-                let to_end = visual && col == usize::MAX;
-                movement::move_vertically(slice, pos, dir, count, Some(col), to_end).0
+                let (target, _) = movement::move_vertically(slice, pos, dir, count, Some(col), visual);
+                // On the first and the last line the cursor stays where it is.
+                if slice.char_to_line(target) == slice.char_to_line(pos.min(slice.len_chars())) {
+                    pos
+                } else {
+                    target
+                }
             }
             MotionSpec::WordForward { long } => {
                 // On the last line break there is nowhere to go.
@@ -2492,7 +2502,12 @@ impl VimEngine {
             MotionSpec::WordBackward { long } => {
                 movement::move_prev_word_start(slice, pos, *long, count)
             }
-            MotionSpec::WordEnd { long } => movement::move_next_word_end(slice, pos, *long, count),
+            MotionSpec::WordEnd { long } => {
+                // Not in the middle of a Windows line break.
+                let last_line = movement::effective_line_count(slice) - 1;
+                movement::move_next_word_end(slice, pos, *long, count)
+                    .min(movement::line_end_exclusive(slice, last_line))
+            }
             MotionSpec::PrevWordEnd { long } => {
                 movement::move_prev_word_end(slice, pos, *long, count)
             }
@@ -3282,9 +3297,11 @@ impl VimEngine {
             // Below or above all lines of the selection.
             slice.char_to_line(primary.to() - 1) - slice.char_to_line(primary.from()) + 1
         };
-        let to_end = self.mode.is_visual() && self.goal_col(doc, pos) == usize::MAX;
+        let line = slice.char_to_line(pos.min(slice.len_chars().saturating_sub(1)));
+        let on_break = self.mode.is_visual() && pos == movement::line_end_exclusive(slice, line);
+        let to_end = on_break && self.goal_col(doc, pos) == usize::MAX;
         let goal_col = to_end.then_some(usize::MAX);
-        let (new_pos, _) = movement::move_vertically(slice, pos, dir, lines, goal_col, to_end);
+        let (new_pos, _) = movement::move_vertically(slice, pos, dir, lines, goal_col, on_break);
         if slice.char_to_line(new_pos).abs_diff(slice.char_to_line(pos)) == lines {
             let shift = |pos| movement::move_vertically(slice, pos, dir, lines, None, false).0;
             let new_range = if primary.is_empty() {
@@ -4178,13 +4195,13 @@ mod tests {
         let text = "ab (c\n\nlast one\n";
         for keys in [
             "Gj", "k", "h", "$l", "G$w", "G$e", "b", "fz", "tz", ";", "%", "'z", "/zzz<CR>", "Gdj",
-            "dk", "dfz", "d%", "ci\"", "vi\"", "G$vl", ":s/zz/y/<CR>", ":nosuch<CR>", "dz",
+            "dk", "dfz", "d%", "ci\"", "vi\"", "G$vll", ":s/zz/y/<CR>", ":nosuch<CR>", "dz",
         ] {
             assert!(failed(text, keys), "{keys} should fail");
         }
         for keys in [
             "j", "G", "gg", "0", "^", "G$", "jx", "jD", "fb", "tb", "G$x", "G$dw", "/last<CR>", "u",
-            "<Esc>", "dd", "ciw", "Gdk", "G$wfzggj",
+            "<Esc>", "dd", "ciw", "Gdk", "G$wfzggj", "G$vl",
         ] {
             assert!(!failed(text, keys), "{keys} should succeed");
         }
