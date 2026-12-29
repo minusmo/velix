@@ -15,6 +15,7 @@ crate::cases! {
     n_keeps_the_direction_of_the_search ["normal:?", "normal:n", "normal:N"] "x1\nx2\nx3\n|a\n", "?x<CR>nnN" => "x1\n|x2\nx3\na\n";
     star_finds_the_word_under_the_cursor ["normal:*"] "f|oo food foo\n", "*" => "foo food |foo\n";
     star_wraps_around ["normal:*"] "foo bar f|oo\n", "*" => "|foo bar foo\n";
+    star_finds_no_word_on_an_empty_line ["normal:*"] "ab\n|\nab\n", "*" => "ab\n|\nab\n";
     hash_finds_the_word_backward ["normal:#"] "foo food f|oo\n", "#" => "|foo food foo\n";
     n_repeats_star_and_hash ["normal:*", "normal:#", "normal:n"] "|foo foo foo foo\n", "*n#n" => "|foo foo foo foo\n";
     backspace_corrects_the_pattern ["search:<BS>"] "|a\nbar\nbaz\n", "/baz<BS>r<CR>" => "a\n|bar\nbaz\n";

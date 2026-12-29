@@ -305,7 +305,8 @@ pub fn move_prev_word_start(slice: RopeSlice, mut pos: usize, long: bool, count:
     if len == 0 || pos == 0 {
         return 0;
     }
-    pos = pos.min(len - 1);
+    // At the end of the text there is no character under the cursor.
+    pos = pos.min(len);
     for _ in 0..count {
         if pos == 0 {
             return 0;
@@ -397,12 +398,13 @@ pub fn move_prev_word_end(slice: RopeSlice, mut pos: usize, long: bool, count: u
     if len == 0 || pos == 0 {
         return 0;
     }
-    pos = pos.min(len - 1);
+    // The end of the text counts as a line break.
+    pos = pos.min(len);
     for _ in 0..count {
         if pos == 0 {
             return 0;
         }
-        let start_cat = categorize_char(slice.char(pos));
+        let start_cat = slice.get_char(pos).map_or(CharCategory::Eol, categorize_char);
         if start_cat != CharCategory::Whitespace && start_cat != CharCategory::Eol {
             while pos > 0 {
                 let cat = categorize_char(slice.char(pos));

@@ -243,8 +243,8 @@ impl Pending {
 struct LastVisual {
     mode: Mode,
     ends: Selection,
-    /// The column that the cursor of a block aimed for.
-    goal_col: Option<usize>,
+    /// The column that the primary cursor aimed for.
+    goal_col: usize,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -387,7 +387,10 @@ impl VimEngine {
                 let rows = self.block(doc, ends.primary()).rows(slice);
                 (ends, rows)
             }
-            _ => (ends.clone(), ends),
+            _ => {
+                let text = ends.clone().transform(|r| selected_text(slice, r));
+                (ends, text)
+            }
         };
         doc.selection = shown.clone();
         self.visual_shape = Some((ends, shown));
@@ -397,7 +400,8 @@ impl VimEngine {
     fn remember_visual(&mut self, doc: &Document) {
         let ends = self.visual_ends(doc);
         let cursor = ends.primary().cursor(doc.text.slice(..));
-        let goal_col = (self.mode == Mode::VisualBlock).then(|| self.goal_col(doc, cursor));
+        let goal_col = self.goal_col(doc, cursor);
+        let ends = ends.clamp(doc.text.len_chars());
         self.last_visual = Some(LastVisual { mode: self.mode, ends, goal_col });
     }
 
@@ -476,7 +480,7 @@ impl VimEngine {
             let slice = doc.text.slice(..);
             doc.selection.clone().transform(|r| {
                 let pos = r.cursor(slice);
-                inclusive_range(slice, pos, pos)
+                inclusive_range(pos, pos)
             })
         };
         self.mode = mode;
@@ -504,9 +508,10 @@ impl VimEngine {
             .transform(|r| Range::point(movement::clamp_normal_pos(slice, r.cursor(slice))));
     }
 
-    /// The cursors to show. A line selection says nothing about their columns.
+    /// The cursors to show. A line selection says nothing about their columns, and a cursor can
+    /// be on the last line break, which is never selected.
     pub fn cursors(&self, doc: &Document) -> Selection {
-        if self.mode == Mode::VisualLine {
+        if matches!(self.mode, Mode::Visual | Mode::VisualLine) {
             self.visual_ends(doc)
         } else {
             doc.selection.clone()
@@ -525,7 +530,7 @@ impl VimEngine {
         let ends = self.visual_ends(doc).transform(|r| {
             let pos = target(r.cursor(slice));
             if extend {
-                inclusive_range(slice, anchor_char(r), pos)
+                inclusive_range(anchor_char(r), pos)
             } else {
                 Range::point(movement::clamp_normal_pos(slice, pos))
             }
@@ -1250,12 +1255,8 @@ impl VimEngine {
         let line_range = if all_lines {
             0..movement::effective_line_count(slice)
         } else {
-            let cur = slice.char_to_line(
-                doc.selection
-                    .primary()
-                    .cursor(slice)
-                    .min(slice.len_chars().saturating_sub(1)),
-            );
+            let last = slice.len_chars().saturating_sub(1);
+            let cur = slice.char_to_line(self.cursor(doc).min(last));
             cur..(cur + 1)
         };
 
@@ -1637,7 +1638,7 @@ impl VimEngine {
                         let block = self.block(doc, ends.primary());
                         let corner = slice.line_to_char(block.cursor_line) + block.cursor_col;
                         self.goal_cols.1.clear();
-                        ends.transform(|r| inclusive_range(slice, corner, anchor_char(r)))
+                        ends.transform(|r| inclusive_range(corner, anchor_char(r)))
                     } else {
                         ends.transform(|r| r.flip())
                     };
@@ -2006,9 +2007,14 @@ impl VimEngine {
             '*' | '#' => {
                 self.pending.clear();
                 let pos = self.cursor(doc);
-                if let Some((a, b)) =
-                    textobject::word_object(doc.text.slice(..), pos, TextObjectType::Inside, false)
-                {
+                let word = textobject::word_object(
+                    doc.text.slice(..),
+                    pos,
+                    TextObjectType::Inside,
+                    false,
+                );
+                // It is empty on a line break.
+                if let Some((a, b)) = word.filter(|(a, b)| a < b) {
                     let word = doc.text.slice(a..b).to_string();
                     self.last_search = format!(r"\b{}\b", regex::escape(&word));
                     self.last_search_forward = c == '*';
@@ -2088,10 +2094,8 @@ impl VimEngine {
                     if let Some(last) = self.last_visual.clone() {
                         self.mode = last.mode;
                         let ends = last.ends.clamp(doc.text.len_chars());
-                        if let Some(col) = last.goal_col {
-                            let cursor = ends.primary().cursor(doc.text.slice(..));
-                            self.goal_cols = (doc.version, vec![(cursor, col)]);
-                        }
+                        let cursor = ends.primary().cursor(doc.text.slice(..));
+                        self.goal_cols = (doc.version, vec![(cursor, last.goal_col)]);
                         self.select_visual(doc, ends);
                     }
                 }
@@ -2403,15 +2407,15 @@ impl VimEngine {
             .iter()
             .map(|r| self.apply_single_motion(doc, r.cursor(slice), &motion, count))
             .collect();
-        let goal_cols = ends.iter().map(|r| {
+        let goal_cols = targets.iter().zip(ends.iter()).filter_map(|(&target, r)| {
             let pos = r.cursor(slice);
             match motion {
-                MotionSpec::Down | MotionSpec::Up => Some(self.goal_col(doc, pos)),
-                MotionSpec::LineEnd => Some(usize::MAX),
+                MotionSpec::Down | MotionSpec::Up => Some((target, self.goal_col(doc, pos))),
+                MotionSpec::Right if target == pos => Some((target, self.goal_col(doc, pos))),
+                MotionSpec::LineEnd => Some((target, usize::MAX)),
                 _ => None,
             }
         });
-        let goal_cols = targets.iter().zip(goal_cols).filter_map(|(&pos, col)| Some((pos, col?)));
         self.goal_cols = (doc.version, goal_cols.collect());
         let mut targets = targets.into_iter();
         self.move_cursors(doc, |pos| targets.next().unwrap_or(pos));
@@ -2449,7 +2453,7 @@ impl VimEngine {
                 }
                 _ => {
                     let target = self.apply_single_motion(doc, pos, motion, count);
-                    movement::clamp_normal_pos(slice, target) == pos
+                    target == pos || movement::clamp_normal_pos(slice, target) == pos
                 }
             }
         })
@@ -2463,23 +2467,27 @@ impl VimEngine {
         count: usize,
     ) -> usize {
         let slice = doc.text.slice(..);
+        // After `$` the cursor is on the line break in the Visual modes.
+        let visual = self.mode.is_visual();
         match motion {
             MotionSpec::Left => {
-                movement::move_horizontally(slice, pos, Direction::Backward, count, false)
+                movement::move_horizontally(slice, pos, Direction::Backward, count, visual)
             }
             MotionSpec::Right => {
-                movement::move_horizontally(slice, pos, Direction::Forward, count, false)
+                let line = slice.char_to_line(pos.min(slice.len_chars().saturating_sub(1)));
+                let at_end = visual && pos == movement::line_end_exclusive(slice, line);
+                movement::move_horizontally(slice, pos, Direction::Forward, count, at_end)
             }
-            MotionSpec::Down => {
+            MotionSpec::Down | MotionSpec::Up => {
+                let down = matches!(motion, MotionSpec::Down);
+                let dir = if down { Direction::Forward } else { Direction::Backward };
                 let col = self.goal_col(doc, pos);
-                movement::move_vertically(slice, pos, Direction::Forward, count, Some(col), false).0
-            }
-            MotionSpec::Up => {
-                let col = self.goal_col(doc, pos);
-                movement::move_vertically(slice, pos, Direction::Backward, count, Some(col), false).0
+                let to_end = visual && col == usize::MAX;
+                movement::move_vertically(slice, pos, dir, count, Some(col), to_end).0
             }
             MotionSpec::WordForward { long } => {
-                movement::move_next_word_start(slice, pos, *long, count)
+                // On the last line break there is nowhere to go.
+                movement::move_next_word_start(slice, pos, *long, count).max(pos)
             }
             MotionSpec::WordBackward { long } => {
                 movement::move_prev_word_start(slice, pos, *long, count)
@@ -2492,7 +2500,7 @@ impl VimEngine {
             MotionSpec::FirstNonWhitespace => movement::move_first_non_whitespace(slice, pos),
             MotionSpec::LineEnd => {
                 let end = Some(usize::MAX);
-                movement::move_vertically(slice, pos, Direction::Forward, count - 1, end, false).0
+                movement::move_vertically(slice, pos, Direction::Forward, count - 1, end, visual).0
             }
             MotionSpec::DocStart => movement::move_to_line(slice, if count > 1 { count } else { 1 }),
             MotionSpec::DocEnd { explicit_line } => {
@@ -2725,11 +2733,9 @@ impl VimEngine {
         self.mode = Mode::Normal;
         self.visual_shape = None;
         self.pending.clear();
-        let slice = doc.text.slice(..);
-        let cursors = starts_of(&ranges)
-            .transform(|r| Range::point(movement::clamp_normal_pos(slice, r.head)));
+        let cursors = starts_of(&ranges);
         if let Operator::Unsupported(_) = op {
-            doc.selection = cursors.clone();
+            doc.selection = normal_cursors(doc.text.slice(..), &cursors);
         }
         self.execute_operator_on_ranges(doc, op, &ranges, cursors, linewise, reg, effects);
     }
@@ -2764,7 +2770,7 @@ impl VimEngine {
                 let to_clipboard = self.registers.targets_clipboard(reg);
                 self.registers
                     .write(reg, RegisterContent::multi(yanked, linewise), true);
-                doc.selection = cursors;
+                doc.selection = normal_cursors(doc.text.slice(..), &cursors);
                 let suffix = if to_clipboard { " (clipboard)" } else { "" };
                 effects.push(EditorEffect::StatusMessage(format!(
                     "Yanked {} range(s){suffix}",
@@ -2901,7 +2907,7 @@ impl VimEngine {
                     .collect();
                 let tx = Transaction::change(&doc.text, edits);
                 doc.commit(tx.with_selection(cursors));
-                doc.selection = doc.selection.clone().clamp(doc.text.len_chars());
+                doc.selection = normal_cursors(doc.text.slice(..), &doc.selection);
             }
             Operator::Unsupported("!") => {
                 // Vim asks for a shell command now. Its letters must not run as commands either.
@@ -3031,6 +3037,9 @@ impl VimEngine {
                 let last = ranges[ranges.len() - 1];
                 let end = last.to().max(last.from() + 1);
                 doc.selection = Selection::single(ranges[0].from(), end);
+            } else if self.mode == Mode::Visual {
+                // What is selected leaves out an empty last line.
+                doc.selection = self.visual_ends(doc).clamp(doc.text.len_chars());
             }
             self.mode = Mode::Normal;
             self.visual_shape = None;
@@ -3234,13 +3243,13 @@ impl VimEngine {
             .collect();
         let primary = doc.selection.primary_index();
         doc.commit(tx.with_selection(Selection::new(cursors, primary)));
-        if linewise {
-            let slice = doc.text.slice(..);
-            doc.selection = doc
-                .selection
-                .clone()
-                .transform(|r| Range::point(movement::move_first_non_whitespace(slice, r.head)));
-        }
+        let slice = doc.text.slice(..);
+        doc.selection = if linewise {
+            let first = |r: Range| Range::point(movement::move_first_non_whitespace(slice, r.head));
+            doc.selection.clone().transform(first)
+        } else {
+            normal_cursors(slice, &doc.selection)
+        };
     }
 
     fn paste_over_visual(&mut self, doc: &mut Document, _effects: &mut Vec<EditorEffect>) {
@@ -3264,12 +3273,7 @@ impl VimEngine {
 
     fn add_cursor_vertical(&mut self, doc: &mut Document, dir: Direction) {
         let slice = doc.text.slice(..);
-        let lines_selected = self.mode == Mode::VisualLine;
-        let selection = if lines_selected {
-            self.visual_ends(doc)
-        } else {
-            doc.selection.clone()
-        };
+        let selection = self.cursors(doc);
         let primary = selection.primary();
         let pos = primary.cursor(slice);
         let lines = if primary.is_empty() {
@@ -3278,16 +3282,21 @@ impl VimEngine {
             // Below or above all lines of the selection.
             slice.char_to_line(primary.to() - 1) - slice.char_to_line(primary.from()) + 1
         };
-        let (new_pos, _) = movement::move_vertically(slice, pos, dir, lines, None, false);
+        let to_end = self.mode.is_visual() && self.goal_col(doc, pos) == usize::MAX;
+        let goal_col = to_end.then_some(usize::MAX);
+        let (new_pos, _) = movement::move_vertically(slice, pos, dir, lines, goal_col, to_end);
         if slice.char_to_line(new_pos).abs_diff(slice.char_to_line(pos)) == lines {
             let shift = |pos| movement::move_vertically(slice, pos, dir, lines, None, false).0;
             let new_range = if primary.is_empty() {
                 Range::point(new_pos)
             } else {
-                inclusive_range(slice, shift(anchor_char(primary)), new_pos)
+                inclusive_range(shift(anchor_char(primary)), new_pos)
             };
             let selection = selection.push(new_range);
-            if lines_selected {
+            if to_end {
+                self.goal_cols.1.push((new_pos, usize::MAX));
+            }
+            if matches!(self.mode, Mode::Visual | Mode::VisualLine) {
                 self.select_visual(doc, selection);
             } else {
                 doc.selection = selection;
@@ -3324,12 +3333,29 @@ fn anchor_char(r: Range) -> usize {
 }
 
 /// A Visual range that includes the characters under both its ends.
-fn inclusive_range(slice: RopeSlice, anchor: usize, cursor: usize) -> Range {
-    let len = slice.len_chars();
+fn inclusive_range(anchor: usize, cursor: usize) -> Range {
     if cursor >= anchor {
-        Range::new(anchor, (cursor + 1).min(len))
+        Range::new(anchor, cursor + 1)
     } else {
-        Range::new((anchor + 1).min(len), cursor)
+        Range::new(anchor + 1, cursor)
+    }
+}
+
+/// What `r` selects in Visual mode: line breaks as a whole, but not the one at the end of the
+/// text, which every line has to keep.
+fn selected_text(slice: RopeSlice, r: Range) -> Range {
+    let len = slice.len_chars();
+    let (from, mut to) = (r.from().min(len), r.to().min(len));
+    if from < to && to < len && slice.char(to - 1) == '\r' && slice.char(to) == '\n' {
+        to += 1;
+    }
+    if to == len && len > 0 {
+        to = movement::line_end_exclusive(slice, slice.char_to_line(len - 1)).max(from);
+    }
+    if r.head < r.anchor {
+        Range::new(to, from)
+    } else {
+        Range::new(from, to)
     }
 }
 
@@ -3395,6 +3421,11 @@ fn merge_overlapping(ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
     merged
 }
 
+/// `cursors` moved to where they can be in Normal mode.
+fn normal_cursors(slice: RopeSlice, cursors: &Selection) -> Selection {
+    cursors.clone().transform(|r| Range::point(movement::clamp_normal_pos(slice, r.head)))
+}
+
 fn starts_of(ranges: &[(usize, usize)]) -> Selection {
     Selection::new(ranges.iter().map(|&(a, _)| Range::point(a)).collect(), 0)
 }
@@ -3403,7 +3434,7 @@ fn starts_of(ranges: &[(usize, usize)]) -> Selection {
 fn whole_lines(slice: RopeSlice, selection: &Selection) -> Selection {
     let len = slice.len_chars();
     if len == 0 {
-        return selection.clone();
+        return selection.clone().clamp(0);
     }
     selection.clone().transform(|r| {
         let l1 = slice.char_to_line(r.from().min(len - 1));

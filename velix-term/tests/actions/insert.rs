@@ -24,6 +24,7 @@ crate::cases! {
     backspace_at_the_start_does_nothing ["insert:<BS>"] "|a\n", "i<BS>x<Esc>" => "|xa\n";
     delete_key_joins_lines ["insert:<Del>"] "a|b\nc\n", "a<Del>x<Esc>" => "ab|xc\n";
     ctrl_w_joins_lines ["insert:<C-w>"] "a\n|b\n", "i<C-w>x<Esc>" => "a|xb\n";
+    ctrl_w_at_the_end_of_the_text_deletes_one_word ["insert:<C-w>"] "a |b", "A<C-w>" => "a |";
     ctrl_w_stops_at_the_line_start ["insert:<C-w>"] "a\n  |b\n", "i<C-w>x<Esc>" => "a\n|xb\n";
     ctrl_w_deletes_spaces_and_the_word_before ["insert:<C-w>"] "ab cd  |b\n", "i<C-w>x<Esc>" => "ab |xb\n";
 }

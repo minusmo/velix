@@ -2246,7 +2246,7 @@ impl App {
 
     fn align_view(&mut self, ratio: f32) {
         let doc = self.active_doc();
-        let pos = doc.selection.primary().cursor(doc.text.slice(..));
+        let pos = self.vim.cursor(doc);
         let cur_line = doc
             .text
             .char_to_line(pos.min(doc.text.len_chars().saturating_sub(1)));
@@ -2264,7 +2264,7 @@ impl App {
         let pos = if matches!(self.vim.mode, Mode::Insert | Mode::Replace) {
             doc.selection.primary().head.min(len)
         } else {
-            doc.selection.primary().cursor(doc.text.slice(..))
+            self.vim.cursor(doc)
         };
         let line = if len == 0 {
             0

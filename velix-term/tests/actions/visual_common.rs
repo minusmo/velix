@@ -209,6 +209,26 @@ crate::scenarios! {
         ed.press("Vj");
         assert_eq!(ed.cursor(), (2, 4));
         ed.press("$");
-        assert_eq!(ed.cursor(), (2, 6));
+        assert_eq!(ed.cursor(), (2, 7));
+    }
+
+    ["visual:G", "visual:zt"]
+    fn an_empty_last_line_scrolls_like_in_normal_mode() {
+        let text = format!("|{}\n", "x\n".repeat(100));
+        let (mut normal, mut visual) = (Editor::new(&text), Editor::new(&text));
+        visual.press("v");
+        for keys in ["G", "zt"] {
+            normal.press(keys);
+            visual.press(keys);
+            assert_eq!(visual.cursor(), (101, 1));
+            assert_eq!(visual.app.panes[0].scroll_row, normal.app.panes[0].scroll_row, "{keys}");
+        }
+    }
+
+    ["visual::"]
+    fn substitute_edits_the_line_of_the_cursor() {
+        let mut ed = Editor::new("|ab\n\n");
+        ed.press("vj:s/a/x/<CR>");
+        assert_eq!(ed.text(), "ab\n\n");
     }
 }

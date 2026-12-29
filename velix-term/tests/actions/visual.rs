@@ -84,7 +84,52 @@ crate::cases! {
     r_on_a_selection_keeps_the_register ["visual:r{char}", "normal:p"] "|abcd\nefgh\n", "yiwjvlrxp" => "abcd\nxabc|dxgh\n";
 
     c_keeps_the_indentation_of_the_lines ["visual-line:c"] "    |b\n  c\nd\n", "Vjcx<Esc>" => "    |x\nd\n";
-    d_on_an_empty_last_line_stays_in_the_text ["visual:d"] "ab\n|\n", "vdx" => "|a\n";
+    d_on_an_empty_last_line_does_nothing ["visual:d"] "ab\n|\n", "vdx" => "ab\n|\n";
+
+    dollar_selects_the_line_break ["visual:$", "visual:d"] "a|bcd\nef\n", "v$d" => "a|ef\n";
+    dollar_with_a_count_selects_the_line_breaks ["visual:$", "visual:d"] "a|bcd\nef\ngh\n", "v2$d" => "a|gh\n";
+    dollar_on_an_empty_line_selects_the_line_break ["visual:$", "visual:d"] "ab\n|\ncd\n", "v$d" => "ab\n|cd\n";
+    dollar_on_the_last_line_keeps_the_line_break ["visual:$", "visual:d"] "ab\nc|def\n", "v$d" => "ab\n|c\n";
+    dollar_on_an_empty_last_line_selects_nothing ["visual:$", "visual:d"] "ab\n|\n", "v$d" => "ab\n|\n";
+    c_after_dollar_joins_the_next_line ["visual:$", "visual:c"] "a|bcd\nef\n", "v$cX<Esc>" => "a|Xef\n";
+    y_after_dollar_yanks_the_line_break ["visual:$", "visual:y"] "a|bcd\nef\n", "v$yP" => "a|bcd\nbcd\nef\n";
+    p_after_dollar_replaces_the_line_break ["visual:$", "visual:p"] "|XY\nabcd\nef\n", "yiwj2lv$p" => "XY\nabX|Yef\n";
+    p_of_lines_after_dollar_adds_no_empty_line ["visual:$", "visual:p"] "|XY\nabcd\nef\n", "yyj2lv$p" => "XY\nab\n|XY\nef\n";
+    j_after_dollar_joins_one_line ["visual:$", "visual:J"] "a|bcd\nef\ngh\n", "v$J" => "abcd| ef\ngh\n";
+    indent_after_dollar_shifts_one_line ["visual:$", "visual:>"] "a|bcd\nef\n", "v$>" => "    |abcd\nef\n";
+    h_after_dollar_goes_to_the_last_character ["visual:$", "visual:h"] "a|bcd\nef\n", "v$hd" => "|a\nef\n";
+    l_after_dollar_stays ["visual:$", "visual:l"] "a|bcd\nef\n", "v$ld" => "a|ef\n";
+    j_after_dollar_selects_the_next_line_break ["visual:$", "visual:j"] "a|bcd\nef\n\ngh\n", "v$jd" => "|a\ngh\n";
+    k_after_dollar_selects_the_line_break_above ["visual:$", "visual:k"] "a|bcd\nef\ngh\n", "vj$kd" => "a|ef\ngh\n";
+    o_after_dollar_keeps_the_line_break ["visual:$", "visual:o"] "a|bcd\nef\n", "v$ohd" => "|ef\n";
+    gv_selects_the_line_break_again ["normal:gv", "visual:d"] "a|bcd\nef\n", "v$<Esc>jgvd" => "a|ef\n";
+    j_after_gv_goes_on_to_the_line_ends ["normal:gv", "visual:j"] "a|bcd\nef\n\ngh\n", "v$<Esc>gggvjd" => "|a\ngh\n";
+    escape_after_dollar_goes_to_the_last_character ["visual:$", "visual:<Esc>"] "a|bcd\nef\n", "v$<Esc>x" => "ab|c\nef\n";
+    dollar_with_two_cursors_selects_both_line_breaks ["visual:$", "visual:d"] "a|b\ncd\nef\n", "<A-j>v$d" => "a|c|ef\n";
+    dollar_selects_a_windows_line_break ["visual:$", "visual:d"] "a|bcd\r\nef\r\n", "v$d" => "a|ef\r\n";
+    h_after_dollar_leaves_a_windows_line_break ["visual:$", "visual:h"] "a|bcd\r\nef\r\n", "v$hd" => "|a\r\nef\r\n";
+    d_deletes_an_empty_windows_line ["visual:d"] "ab\r\n|\r\ncd\r\n", "vd" => "ab\r\n|cd\r\n";
+    dollar_on_the_last_line_keeps_a_windows_line_break ["visual:$", "visual:d"] "ab\r\nc|d\r\n", "v$d" => "ab\r\n|c\r\n";
+    dollar_before_the_selection_leaves_the_line_break ["normal:$", "visual:d"] "a|bcd\nef\n", "$vhd" => "a|b\nef\n";
+    j_after_dollar_before_the_selection_goes_to_the_line_end ["normal:$", "visual:j"] "a|bcd\nefgh\nij\n", "$vjd" => "abc|ij\n";
+    dollar_before_the_selection_works_without_a_last_line_break ["normal:$", "visual:h"] "a|bcd", "$vhd" => "a|b";
+    l_after_dollar_keeps_going_to_the_line_ends ["visual:$", "visual:l", "visual:j"] "a|b\nabcd\nx\n", "v$ljd" => "a|x\n";
+    j_joins_an_empty_last_line ["visual:J"] "|a\nb\n\n", "vjjJ" => "a |b\n";
+    gj_joins_an_empty_last_line ["visual:gJ"] "|a\nb\n\n", "vjjgJ" => "a|b\n";
+    d_from_a_line_break_goes_to_the_next_line ["visual:$", "visual:d"] "ab\n|cde\n", "vk$d" => "ab|de\n";
+    big_u_from_a_line_break_stays_in_the_text ["visual:$", "visual:U"] "ab\n|cde\n", "vk$U" => "a|b\nCde\n";
+    y_from_a_line_break_stays_in_the_text ["visual:$", "visual:y"] "ab\n|cde\n", "vk$y" => "a|b\ncde\n";
+    big_p_of_a_line_break_first_stays_in_the_text ["visual:$", "normal:P"] "abc\n|\nd\n", "v$kyP" => "a|b\n\nc\n\nd\n";
+    p_of_a_line_break_first_stays_in_the_text ["visual:$", "normal:p"] "abc\n|\nd\n", "v$kyp" => "ab|c\n\n\n\nd\n";
+    w_after_dollar_on_the_last_line_stays ["visual:$", "visual:w"] "a|bc\n", "v$whd" => "|a\n";
+    b_from_the_end_of_the_text_goes_to_the_last_word ["visual:$", "visual:b"] "a|b c", "v$bd" => "|a";
+    star_after_dollar_finds_no_word ["visual:$", "visual:*"] "a|b\ncd\nab\n", "v$*d" => "a|cd\nab\n";
+    ge_from_the_end_of_the_text_goes_to_the_last_character ["visual:$", "visual:ge"] "ab |cd", "v$ged" => "ab| ";
+    y_in_an_empty_text_yanks_nothing ["visual:$", "visual:y"] "|", "v$y" => "|";
+    y_of_lines_in_an_empty_text_yanks_nothing ["visual-line:y"] "|", "Vy" => "|";
+    alt_j_after_dollar_selects_both_line_breaks ["visual:$", "visual:<A-j>"] "a|b\ncdef\ng\n", "v$<A-j>d" => "a|c|g\n";
+    alt_k_on_an_empty_last_line_selects_the_line_above ["visual:<A-k>"] "abc\nd\n|\n", "v<A-k>d" => "abc\n|\n|\n";
+    h_after_dollar_works_without_a_last_line_break ["visual:$", "visual:h"] "a|bcd", "v$hd" => "|a";
 
     keys_after_an_unsupported_operator_leave_the_selection_alone ["visual-line:=", "operator:d"] "|a\nb\n\nc\n", "vip=dd" => "|b\n\nc\n";
     an_unsupported_operator_goes_to_the_start_of_the_selection ["visual-line:gc"] "a\nb\n|c\n", "Vkgc" => "a\n|b\nc\n";
@@ -146,6 +191,9 @@ pub mod blocks {
         gv_selects_a_block_with_a_corner_on_a_shorter_line ["normal:gv", "visual-block:d"] "abc|def\nab\n", "<C-v>j<Esc>gggvd" => "ab|ef\nab\n";
         gv_selects_up_to_the_line_ends_again ["normal:gv", "visual-block:d"] "ab|cdef\nabc\n", "<C-v>j$<Esc>gggvd" => "a|b\na|b\n";
         h_after_dollar_ends_the_block_at_the_cursor ["visual-block:$", "visual-block:h"] "ab|cdef\na\nabc\n", "<C-v>jj$hAX<Esc>" => "abc|Xdef\na  |X\nabc|X\n";
+        y_of_a_block_in_an_empty_text_yanks_nothing ["visual-block:$", "visual-block:y"] "|", "<C-v>$y" => "|";
+        l_after_dollar_keeps_going_to_the_line_ends ["visual-block:$", "visual-block:l", "visual-block:j"] "a|b\nabcd\n", "<C-v>$ljd" => "|a\n|a\n";
+        h_after_dollar_selects_up_to_the_last_character ["visual-block:$", "visual-block:h"] "a|bcd\nefgh\n", "<C-v>j$hd" => "|a\n|e\n";
         big_a_after_dollar_appends_to_every_line ["visual-block:$", "visual-block:A"] "ab|cdef\n\na\nabc\n", "<C-v>3j$AX<Esc>" => "abcdef|X\n|X\na|X\nabc|X\n";
     }
 }
@@ -182,8 +230,8 @@ fn object_claims(context: &str) -> Vec<String> {
         .collect()
 }
 
-/// `text` with everything from the cursor of `before` to that of `after` selected. After `$` a
-/// block goes on `to_line_ends`.
+/// `text` with everything from the cursor of `before` to that of `after` selected. After `$` the
+/// selection goes on `to_line_ends`.
 pub fn selected(mode: Mode, before: &str, after: &str, to_line_ends: bool) -> String {
     let anchor = before.chars().position(|c| c == '|').unwrap();
     let head = after.chars().position(|c| c == '|').unwrap();
@@ -199,7 +247,12 @@ pub fn selected(mode: Mode, before: &str, after: &str, to_line_ends: bool) -> St
     };
     let mut ranges = Vec::new();
     match mode {
-        Mode::Visual => ranges.push((lo, (hi + 1).min(text.len()))),
+        Mode::Visual => {
+            // The last line break is not selected.
+            let hi = if to_line_ends { line_end(hi) } else { hi };
+            let last = if text.last() == Some(&'\n') { text.len() - 1 } else { text.len() };
+            ranges.push((lo, (hi + 1).min(last)));
+        }
         Mode::VisualLine => ranges.push((line_start(lo), (line_end(hi) + 1).min(text.len()))),
         _ => {
             let (left, right) = (column(anchor).min(head_column), column(anchor).max(head_column));
@@ -252,6 +305,7 @@ fn every_motion_extends_the_selection() {
                 ed.press(keys);
                 assert_eq!(ed.mode(), mode);
                 let to_line_ends = keys
+                    .replace("<End>", "$")
                     .rsplit_once('$')
                     .is_some_and(|(_, rest)| rest.chars().all(|c| "jk".contains(c)));
                 let expected = selected(mode, before, after, to_line_ends);
