@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [0.1.0-beta.3] - 2026-12-29
+
 ### 추가
 
 - 비주얼 모드의 `r{문자}`: 줄바꿈을 뺀 선택한 글자를 모두 `{문자}`로 바꿉니다. 전에는 `r`이 무시되고 뒤에 친 글자가 명령으로 실행되어 `vlrx`가 선택 영역을 지웠습니다.
@@ -256,6 +258,7 @@
 - `r<CR>`과 `r<Tab>`은 아직 지원하지 않습니다.
 - `p`와 `i`/`a` 등 입력 명령, 텍스트 객체, 검색 이동은 카운트(`3p`, `3ix`, `d2aw`, `2n`)를 무시합니다. 연산자 뒤의 검색(`d2n`)은 카운트를 따릅니다.
 - 비주얼 모드에서 한 편집은 `.`으로 반복되지 않습니다.
+- `v$`는 줄바꿈을 선택하지 않고 줄의 마지막 글자까지만 선택합니다.
 - 스왑/복구 파일이 없습니다.
 - 매크로는 피커, 파일 익스플로러, 도움말 안에서 누른 키를 녹화하지 않으며, 재생 중 이들이 열리면 멈춥니다.
 - SSH로 접속한 서버에서는 `"+`와 기본 `y`가 사용자 컴퓨터의 클립보드에 닿지 않습니다 (OSC 52 미지원). Velix 안에서의 복사와 붙여넣기는 됩니다.
@@ -264,6 +267,7 @@
 - TypeScript 파일은 JavaScript 문법으로, C++ 파일은 C 문법으로 강조합니다. Java와 Zig는 구문 강조가 없습니다.
 - 사전 빌드 바이너리는 macOS와 Linux(각각 `x86_64`, `aarch64`)만 제공합니다. Linux와 Windows에서는 테스트하지 않았습니다.
 
+[0.1.0-beta.3]: https://github.com/minusmo/velix/compare/v0.1.0-beta.2...v0.1.0-beta.3
 [0.1.0-beta.2]: https://github.com/minusmo/velix/compare/v0.1.0-beta.1...v0.1.0-beta.2
 [0.1.0-beta.1]: https://github.com/minusmo/velix/compare/v0.1.0-alpha.14...v0.1.0-beta.1
 [0.1.0-alpha.14]: https://github.com/minusmo/velix/compare/v0.1.0-alpha.13...v0.1.0-alpha.14
