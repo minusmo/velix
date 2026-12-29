@@ -79,8 +79,8 @@ pub enum Operator {
     Lowercase,
     Uppercase,
     ToggleCase,
-    /// An operator of Vim that Velix does not have yet, by its keys. It takes its motion, so
-    /// that the keys of the motion do not run as commands.
+    /// An operator of Vim that Velix does not have yet, by its keys. It takes its motion or ends
+    /// the selection, so that the keys after it do not do something else than in Vim.
     Unsupported(&'static str),
 }
 
@@ -1713,8 +1713,8 @@ impl VimEngine {
             'y' => self.pending.operator = Some(Operator::Yank),
             '>' => self.pending.operator = Some(Operator::Indent),
             '<' => self.pending.operator = Some(Operator::Dedent),
-            '=' if !self.mode.is_visual() => self.pending.operator = Some(Operator::Unsupported("=")),
-            '!' if !self.mode.is_visual() => self.pending.operator = Some(Operator::Unsupported("!")),
+            '=' => self.start_operator(doc, Operator::Unsupported("="), effects),
+            '!' => self.start_operator(doc, Operator::Unsupported("!"), effects),
 
             // Helix cursor rotation
             ')' if self.pending.operator.is_none() => {
@@ -1993,37 +1993,14 @@ impl VimEngine {
                         self.select_visual(doc, sel.clamp(doc.text.len_chars()));
                     }
                 }
-                'u' => {
-                    if self.mode.is_visual() {
-                        self.apply_operator_visual(doc, Operator::Lowercase, effects);
-                    } else {
-                        self.pending.operator = Some(Operator::Lowercase);
-                    }
-                }
-                'U' => {
-                    if self.mode.is_visual() {
-                        self.apply_operator_visual(doc, Operator::Uppercase, effects);
-                    } else {
-                        self.pending.operator = Some(Operator::Uppercase);
-                    }
-                }
-                '~' => {
-                    if self.mode.is_visual() {
-                        self.apply_operator_visual(doc, Operator::ToggleCase, effects);
-                    } else {
-                        self.pending.operator = Some(Operator::ToggleCase);
-                    }
-                }
+                'u' => self.start_operator(doc, Operator::Lowercase, effects),
+                'U' => self.start_operator(doc, Operator::Uppercase, effects),
+                '~' => self.start_operator(doc, Operator::ToggleCase, effects),
                 'J' => self.join(doc, true),
-                'q' | 'w' | 'c' | '?' if !self.mode.is_visual() => {
-                    let keys = match c {
-                        'q' => "gq",
-                        'w' => "gw",
-                        'c' => "gc",
-                        _ => "g?",
-                    };
-                    self.pending.operator = Some(Operator::Unsupported(keys));
-                }
+                'q' => self.start_operator(doc, Operator::Unsupported("gq"), effects),
+                'w' => self.start_operator(doc, Operator::Unsupported("gw"), effects),
+                'c' => self.start_operator(doc, Operator::Unsupported("gc"), effects),
+                '?' => self.start_operator(doc, Operator::Unsupported("g?"), effects),
                 _ => self.pending.clear(),
             },
             PrefixKey::LeftBracket => match c {
@@ -2078,9 +2055,7 @@ impl VimEngine {
                     'z' => effects.push(EditorEffect::CenterView),
                     't' => effects.push(EditorEffect::TopView),
                     'b' => effects.push(EditorEffect::BottomView),
-                    'f' if !self.mode.is_visual() => {
-                        self.pending.operator = Some(Operator::Unsupported("zf"));
-                    }
+                    'f' => self.start_operator(doc, Operator::Unsupported("zf"), effects),
                     _ => {}
                 }
             }
@@ -2616,6 +2591,15 @@ impl VimEngine {
         }
     }
 
+    /// Apply `op` to the selection, or wait for its motion in Normal mode.
+    fn start_operator(&mut self, doc: &mut Document, op: Operator, effects: &mut Vec<EditorEffect>) {
+        if self.mode.is_visual() {
+            self.apply_operator_visual(doc, op, effects);
+        } else {
+            self.pending.operator = Some(op);
+        }
+    }
+
     fn apply_operator_visual(
         &mut self,
         doc: &mut Document,
@@ -2624,7 +2608,7 @@ impl VimEngine {
     ) {
         let reg = self.pending.register;
         let linewise = self.mode == Mode::VisualLine;
-        if op != Operator::Yank {
+        if !matches!(op, Operator::Yank | Operator::Unsupported(_)) {
             self.forget_repeat();
         }
         self.last_visual = Some((self.mode, self.visual_ends(doc)));
@@ -2634,6 +2618,9 @@ impl VimEngine {
         self.visual_shape = None;
         self.pending.clear();
         let cursors = starts_of(&ranges);
+        if let Operator::Unsupported(_) = op {
+            doc.selection = cursors.clone();
+        }
         self.execute_operator_on_ranges(doc, op, &ranges, cursors, linewise, reg, effects);
     }
 

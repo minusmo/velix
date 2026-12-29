@@ -72,6 +72,12 @@ crate::cases! {
 
     c_keeps_the_indentation_of_the_lines ["visual-line:c"] "    |b\n  c\nd\n", "Vjcx<Esc>" => "    |x\nd\n";
     d_on_an_empty_last_line_stays_in_the_text ["visual:d"] "ab\n|\n", "vdx" => "|a\n";
+
+    keys_after_an_unsupported_operator_leave_the_selection_alone ["visual-line:=", "operator:d"] "|a\nb\n\nc\n", "vip=dd" => "|b\n\nc\n";
+    an_unsupported_operator_goes_to_the_start_of_the_selection ["visual-line:gc"] "a\nb\n|c\n", "Vkgc" => "a\n|b\nc\n";
+    an_unsupported_operator_is_not_repeated ["visual:=", "visual:gq", "normal:."] "|abcd\n", "xvl=vlgq." => "|cd\n";
+    gv_selects_again_after_an_unsupported_operator ["visual:g?", "normal:gv"] "a|bcd\n", "vlg?gv" => "a«bc|»d\n";
+    a_shell_filter_can_be_given_up ["visual:!", "command:<Esc>"] "a|bcd\n", "vl!so<Esc>x" => "a|cd\n";
 }
 
 pub mod blocks {
@@ -107,12 +113,16 @@ pub const MODES: [(&str, &str, Mode); 3] = [
     ("visual-block", "<C-v>", Mode::VisualBlock),
 ];
 
+/// Operators that Velix does not have yet.
+const UNSUPPORTED: [&str; 7] = ["=", "!", "gq", "gw", "gc", "g?", "zf"];
+
 /// Actions covered by the tests below that run in every Visual mode.
 pub fn claims() -> Vec<String> {
     let mut claims = Vec::new();
     for (context, ..) in MODES {
         claims.extend(motion_claims(context));
         claims.extend(object_claims(context));
+        claims.extend(UNSUPPORTED.map(|operator| format!("{context}:{operator}")));
     }
     claims
 }
@@ -235,5 +245,28 @@ fn every_text_object_can_be_selected() {
                 assert_eq!((ed.text(), line), (expected.text(), expected_line), "{start}{object}d on {before:?}");
             }
         });
+    }
+}
+
+#[test]
+fn an_unsupported_operator_ends_the_selection_and_says_so() {
+    let selections = [("vj", "a|bc\nabc\n"), ("Vj", "|abc\nabc\n"), ("<C-v>jl", "a|bc\na|bc\n")];
+    for ((context, ..), (select, after)) in MODES.into_iter().zip(selections) {
+        for operator in UNSUPPORTED {
+            covering([format!("{context}:{operator}")], || {
+                let keys = format!("{select}{operator}");
+                let mut ed = Editor::new("a|bc\nabc\n");
+                ed.press(&keys);
+                if operator == "!" {
+                    assert_eq!(ed.mode(), Mode::Command, "after {keys}");
+                    assert!(ed.command_line().starts_with(":!█"), "{}", ed.command_line());
+                    ed.press("dd<CR>");
+                    ed.assert_status("Unknown command: :!dd");
+                } else {
+                    ed.assert_status(&format!("{operator} is not supported yet"));
+                }
+                assert_eq!((ed.state(), ed.mode()), (after.into(), Mode::Normal), "after {keys}");
+            });
+        }
     }
 }
